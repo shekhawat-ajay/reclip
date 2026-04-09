@@ -22,6 +22,17 @@
       --shimmer: linear-gradient(90deg, #ebe8e2 25%, #f0ede7 50%, #ebe8e2 75%);
     }
 
+    body.dark {
+      --bg: #121211;
+      --fg: #f4f1eb;
+      --accent: #ff6b35;
+      --accent-hover: #ff7f50;
+      --muted: #7c7869;
+      --card: #1c1c1a;
+      --card-border: #2a2a2a;
+      --shimmer: linear-gradient(90deg, #1c1c1a 25%, #2a2a2a 50%, #1c1c1a 75%);
+    }
+
     * { margin: 0; padding: 0; box-sizing: border-box; }
 
     body {
@@ -46,7 +57,27 @@
       max-width: 620px;
       margin: 0 auto;
       padding: 60px 24px 80px;
+      position: relative;
     }
+
+    .theme-toggle {
+      position: absolute;
+      top: 60px;
+      right: 24px;
+      background: var(--card);
+      border: 1.5px solid var(--card-border);
+      color: var(--fg);
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 0.2s;
+    }
+    .theme-toggle:hover { border-color: var(--accent); color: var(--accent); }
+    .theme-toggle svg { width: 18px; height: 18px; }
 
     .brand { margin-bottom: 48px; }
     .brand h1 {
@@ -402,10 +433,107 @@
       .controls { flex-wrap: wrap; }
       .fetch-btn { width: 100%; }
     }
+
+    /* Drag & Drop */
+    .drop-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(232, 93, 42, 0.1);
+      backdrop-filter: blur(2px);
+      z-index: 9999;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      border: 3px dashed var(--accent);
+      margin: 20px;
+      border-radius: var(--radius);
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0% { opacity: 0.8; }
+      50% { opacity: 1; }
+      100% { opacity: 0.8; }
+    }
+    body.dragging .drop-overlay { display: flex; }
+    .drop-msg {
+      background: var(--card);
+      padding: 24px 48px;
+      border-radius: var(--radius);
+      box-shadow: 0 12px 40px rgba(0,0,0,0.12);
+      font-family: 'Instrument Serif', serif;
+      font-size: 1.8rem;
+      color: var(--accent);
+      pointer-events: auto;
+    }
+
+    /* History */
+    .history-section {
+      margin-top: 48px;
+      padding-top: 32px;
+      border-top: 1.5px solid var(--card-border);
+      display: none;
+    }
+    .history-section.visible { display: block; }
+    .history-section h3 {
+      font-family: 'Instrument Serif', serif;
+      font-size: 1.8rem;
+      font-weight: 400;
+      margin-bottom: 16px;
+      color: var(--fg);
+    }
+    .history-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .history-item {
+      cursor: pointer;
+      border: 1.5px solid var(--card-border);
+      border-radius: 10px;
+      background: var(--card);
+      padding: 8px;
+      transition: all 0.2s;
+      position: relative;
+    }
+    .history-item:hover { border-color: var(--accent); transform: translateY(-2px); }
+    .history-thumb {
+      width: 100%;
+      aspect-ratio: 16/9;
+      background: var(--card-border);
+      border-radius: 6px;
+      overflow: hidden;
+      margin-bottom: 6px;
+    }
+    .history-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .history-title {
+      font-size: 0.65rem;
+      color: var(--fg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .clear-history {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 0.65rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      cursor: pointer;
+    }
+    .clear-history:hover { color: var(--error); }
   </style>
 </head>
 <body>
+  <div id="drop-overlay" class="drop-overlay">
+    <div class="drop-msg">Drop links to add</div>
+  </div>
   <div class="page">
+    <button class="theme-toggle" id="themeToggle" onclick="toggleTheme()" title="Toggle Theme">
+      <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></svg>
+    </button>
     <div class="brand">
       <h1>Re<em>Clip</em></h1>
       <p>Free media downloader</p>
@@ -424,6 +552,12 @@
 
     <div id="cards" class="cards"></div>
 
+    <div id="history-section" class="history-section">
+      <h3>Recent Downloads</h3>
+      <div id="history-list" class="history-list"></div>
+      <button class="clear-history" onclick="clearHistory()">Clear History</button>
+    </div>
+
     <div class="footer">
       YouTube &middot; TikTok &middot; Instagram &middot; Twitter/X &middot; Reddit &middot; Facebook<br>
       Vimeo &middot; Twitch &middot; Dailymotion &middot; SoundCloud &middot; Loom &middot; Streamable<br>
@@ -434,6 +568,123 @@
   <script>
     let currentFormat = 'video';
     let cardData = [];
+    const MAX_HISTORY = 10;
+
+    // History logic
+    function renderHistory() {
+      const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
+      const container = document.getElementById('history-section');
+      const list = document.getElementById('history-list');
+
+      if (!history.length) {
+        container.classList.remove('visible');
+        return;
+      }
+
+      container.classList.add('visible');
+      list.innerHTML = history.map((item, idx) => `
+        <div class="history-item" onclick="useHistory(${idx})" title="${esc(item.title)}">
+          <div class="history-thumb">
+            ${item.thumbnail ? `<img src="${item.thumbnail}" alt="">` : `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:1.5rem">?</div>`}
+          </div>
+          <div class="history-title">${esc(item.title || 'Untitled')}</div>
+        </div>
+      `).join('');
+    }
+
+    function addToHistory(card) {
+      let history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
+      history = history.filter(h => h.url !== card.url);
+      history.unshift({
+        url: card.url,
+        title: card.title,
+        thumbnail: card.thumbnail
+      });
+      history = history.slice(0, MAX_HISTORY);
+      localStorage.setItem('reclip-history', JSON.stringify(history));
+      renderHistory();
+    }
+
+    function useHistory(idx) {
+      const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
+      const item = history[idx];
+      if (!item) return;
+      const input = document.getElementById('urls');
+      const current = input.value.trim();
+      if (!current.includes(item.url)) {
+        input.value = current ? current + ', ' + item.url : item.url;
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function clearHistory() {
+      if (confirm('Clear your download history?')) {
+        localStorage.removeItem('reclip-history');
+        renderHistory();
+      }
+    }
+
+    // Theme logic
+    function updateThemeUI() {
+      const isDark = document.body.classList.contains('dark');
+      const icon = document.getElementById('themeIcon');
+      if (isDark) {
+        icon.innerHTML = '<path d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364l-.707.707M6.343 17.657l-.707.707m12.728 0l-.707-.707M6.343 6.343l-.707-.707M12 8a4 4 0 100 8 4 4 0 000-8z"/>';
+      } else {
+        icon.innerHTML = '<path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/>';
+      }
+    }
+
+    function toggleTheme() {
+      document.body.classList.toggle('dark');
+      const isDark = document.body.classList.contains('dark');
+      localStorage.setItem('reclip-theme', isDark ? 'dark' : 'light');
+      updateThemeUI();
+    }
+
+    // Initialize theme
+    if (localStorage.getItem('reclip-theme') === 'dark' || 
+        (!localStorage.getItem('reclip-theme') && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+      document.body.classList.add('dark');
+    }
+    updateThemeUI();
+    renderHistory();
+
+    // Browser Notifications
+    if ('Notification' in window && Notification.permission === 'default') {
+      setTimeout(() => {
+        Notification.requestPermission();
+      }, 2000);
+    }
+
+    function notify(title, body) {
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification(title, { body, icon: '/static/favicon.svg' });
+      }
+    }
+
+    // Drag & Drop
+    window.addEventListener('dragover', e => {
+      e.preventDefault();
+      document.body.classList.add('dragging');
+    });
+    window.addEventListener('dragleave', e => {
+      // Check if we're actually leaving the window
+      if (!e.relatedTarget) document.body.classList.remove('dragging');
+    });
+    window.addEventListener('drop', e => {
+      e.preventDefault();
+      document.body.classList.remove('dragging');
+      const text = e.dataTransfer.getData('text/plain');
+      if (text) {
+        const urls = text.split(/[\s,]+/).filter(u => u.trim().startsWith('http'));
+        if (urls.length) {
+          const input = document.getElementById('urls');
+          const current = input.value.trim();
+          input.value = current ? current + ', ' + urls.join(', ') : urls.join(', ');
+        }
+      }
+    });
 
     function setFormat(btn) {
       if (btn.disabled || btn.classList.contains('active')) return;
@@ -696,6 +947,8 @@
             c.filename = data.filename;
             renderCard(idx);
             saveCard(idx);
+            notify('Download Ready', `Finished: ${c.title || c.filename}`);
+            addToHistory(c);
           } else if (data.status === 'error') {
             clearInterval(iv);
             c.status = 'error';

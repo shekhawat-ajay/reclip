@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 import glob
 import json
@@ -16,8 +17,15 @@ jobs = {}
 def run_download(job_id, url, format_choice, format_id):
     job = jobs[job_id]
     out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
+    # [download]  10.0% of 100.00MiB at 10.00MiB/s ETA 00:09
+    progress_re = re.compile(r'\[download\]\s+([\d\.]+)%\s+of\s+(?:~\s*)?([\d\.]+\w+)\s+at\s+([\d\.]+\w+/s)\s+ETA\s+([\d:]+)')
 
-    cmd = ["yt-dlp", "--no-playlist", "-o", out_template]
+    job["percent"] = 0
+    job["speed"] = "calculating..."
+    job["eta"] = "calculating..."
+    job["total_size"] = "calculating..."
+
+    cmd = ["yt-dlp", "--newline", "--no-playlist", "-o", out_template]
 
     if format_choice == "audio":
         cmd += ["-x", "--audio-format", "mp3"]
@@ -29,10 +37,23 @@ def run_download(job_id, url, format_choice, format_id):
     cmd.append(url)
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if result.returncode != 0:
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        
+        for line in process.stdout:
+            match = progress_re.search(line)
+            if match:
+                job["percent"] = float(match.group(1))
+                job["total_size"] = match.group(2)
+                job["speed"] = match.group(3)
+                job["eta"] = match.group(4)
+            elif "100%" in line:
+                job["percent"] = 100
+
+        process.wait(timeout=300)
+        
+        if process.returncode != 0:
             job["status"] = "error"
-            job["error"] = result.stderr.strip().split("\n")[-1]
+            job["error"] = f"Exit code {process.returncode}"
             return
 
         files = glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*"))
@@ -56,6 +77,7 @@ def run_download(job_id, url, format_choice, format_id):
                     pass
 
         job["status"] = "done"
+        job["percent"] = 100
         job["file"] = chosen
         ext = os.path.splitext(chosen)[1]
         title = job.get("title", "").strip()
@@ -66,9 +88,13 @@ def run_download(job_id, url, format_choice, format_id):
         else:
             job["filename"] = os.path.basename(chosen)
     except subprocess.TimeoutExpired:
+        if 'process' in locals():
+            process.kill()
         job["status"] = "error"
         job["error"] = "Download timed out (5 min limit)"
     except Exception as e:
+        if 'process' in locals():
+            process.kill()
         job["status"] = "error"
         job["error"] = str(e)
 
@@ -154,6 +180,10 @@ def check_status(job_id):
         "status": job["status"],
         "error": job.get("error"),
         "filename": job.get("filename"),
+        "percent": job.get("percent", 0),
+        "speed": job.get("speed"),
+        "eta": job.get("eta"),
+        "total_size": job.get("total_size"),
     })
 
 

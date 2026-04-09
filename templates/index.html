@@ -270,6 +270,29 @@
     .card-status.done { color: var(--success); }
     .card-status.error { color: var(--error); }
 
+    .progress-container {
+      width: 100%;
+      height: 6px;
+      background: var(--card-border);
+      border-radius: 3px;
+      margin-top: 12px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--accent);
+      width: 0%;
+      transition: width 0.3s ease;
+    }
+    .dl-stats {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.65rem;
+      color: var(--muted);
+      margin-top: 6px;
+      letter-spacing: 0.02em;
+    }
+
     .q-chip {
       padding: 4px 10px;
       border: 1.5px solid var(--card-border);
@@ -565,10 +588,22 @@
       }
 
       let actionHtml = '';
+      let progressHtml = '';
+
       if (c.status === 'ready') {
         actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download</button>${qualityChips}`;
       } else if (c.status === 'downloading') {
         actionHtml = `<span class="card-status downloading"><span class="spin"></span> Downloading...</span>`;
+        progressHtml = `
+          <div class="progress-container">
+            <div class="progress-fill" style="width: ${c.percent || 0}%"></div>
+          </div>
+          <div class="dl-stats">
+            <span>${c.speed || 'calculating...'}</span>
+            <span>${c.total_size || 'calculating...'}</span>
+            <span>${c.eta ? 'ETA ' + c.eta : 'calculating...'}</span>
+          </div>
+        `;
       } else if (c.status === 'done') {
         actionHtml = `<button class="card-dl-btn done" onclick="saveCard(${idx})">Save</button>
           <span class="card-status done">${esc(c.filename || '')}</span>`;
@@ -583,6 +618,7 @@
           <div class="card-title">${esc(c.title || 'Untitled')}</div>
           <div class="card-meta">${esc(c.uploader)}${c.duration ? ' · ' + fmtDur(c.duration) : ''}</div>
           <div class="card-actions">${actionHtml}</div>
+          ${progressHtml}
         </div>
       `;
     }
@@ -652,6 +688,12 @@
             clearInterval(iv);
             c.status = 'error';
             c.error = data.error;
+            renderCard(idx);
+          } else if (data.status === 'downloading') {
+            c.percent = data.percent;
+            c.speed = data.speed;
+            c.eta = data.eta;
+            c.total_size = data.total_size;
             renderCard(idx);
           }
         } catch {

@@ -120,7 +120,8 @@
       text-transform: uppercase;
     }
     .pill.active { background: var(--fg); color: var(--bg); }
-    .pill:not(.active):hover { color: var(--fg); }
+    .pill:not(.active):hover:not(:disabled) { color: var(--fg); }
+    .pill:disabled { opacity: 0.5; cursor: not-allowed; }
 
     .fetch-btn {
       flex: 1;
@@ -435,9 +436,13 @@
     let cardData = [];
 
     function setFormat(btn) {
+      if (btn.disabled || btn.classList.contains('active')) return;
       document.querySelectorAll('.pill').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       currentFormat = btn.dataset.format;
+
+      const urls = parseUrls(document.getElementById('urls').value);
+      if (urls.length > 0) go();
     }
 
     function parseUrls(text) {
@@ -480,50 +485,57 @@
 
       const btn = document.getElementById('goBtn');
       const container = document.getElementById('cards');
+      const pills = document.querySelectorAll('.pill');
+
       btn.disabled = true;
+      pills.forEach(p => p.disabled = true);
       btn.textContent = 'Loading...';
+
       container.innerHTML = '';
       cardData = [];
 
-      for (let i = 0; i < urls.length; i++) {
-        const url = urls[i];
-        const idx = cardData.length;
-        cardData.push({ url, status: 'loading' });
-        renderCard(idx);
+      try {
+        for (let i = 0; i < urls.length; i++) {
+          const url = urls[i];
+          const idx = cardData.length;
+          cardData.push({ url, status: 'loading' });
+          renderCard(idx);
 
-        try {
-          const res = await fetch('/api/info', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url }),
-          });
-          const data = await res.json();
-          if (data.error) {
-            cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
-          } else {
-            cardData[idx] = {
-              ...cardData[idx],
-              status: 'ready',
-              title: data.title || '',
-              thumbnail: data.thumbnail || '',
-              duration: data.duration,
-              uploader: data.uploader || '',
-              formats: data.formats || [],
-              selectedFormatId: data.formats?.[0]?.id || null,
-            };
+          try {
+            const res = await fetch('/api/info', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ url }),
+            });
+            const data = await res.json();
+            if (data.error) {
+              cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
+            } else {
+              cardData[idx] = {
+                ...cardData[idx],
+                status: 'ready',
+                title: data.title || '',
+                thumbnail: data.thumbnail || '',
+                duration: data.duration,
+                uploader: data.uploader || '',
+                formats: data.formats || [],
+                selectedFormatId: data.formats?.[0]?.id || null,
+              };
+            }
+          } catch (err) {
+            cardData[idx] = { ...cardData[idx], status: 'info-error', error: err.message };
           }
-        } catch (err) {
-          cardData[idx] = { ...cardData[idx], status: 'info-error', error: err.message };
+          renderCard(idx);
         }
-        renderCard(idx);
-      }
 
-      if (cardData.filter(c => c.status === 'ready').length > 1) {
-        renderDownloadAll();
+        if (cardData.filter(c => c.status === 'ready').length > 1) {
+          renderDownloadAll();
+        }
+      } finally {
+        btn.disabled = false;
+        pills.forEach(p => p.disabled = false);
+        btn.textContent = 'Fetch';
       }
-
-      btn.disabled = false;
-      btn.textContent = 'Fetch';
     }
 
     function renderCard(idx) {

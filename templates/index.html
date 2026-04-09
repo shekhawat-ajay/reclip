@@ -772,6 +772,60 @@
       cursor: pointer;
     }
     .clear-history:hover { color: var(--error); }
+
+    .remove-history-btn {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      background: rgba(0,0,0,0.5);
+      border: none;
+      color: #fff;
+      border-radius: 4px;
+      cursor: pointer;
+      padding: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      transition: all 0.2s;
+    }
+    .history-item:hover .remove-history-btn { opacity: 1; }
+    .remove-history-btn:hover { background: var(--error); }
+    
+    .dup-badge {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      background: var(--error);
+      color: #fff;
+      font-size: 0.55rem;
+      padding: 3px 6px;
+      border-radius: 4px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      z-index: 2;
+      box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+    }
+    
+    .reset-btn {
+      background: none;
+      border: 1.5px solid var(--card-border);
+      color: var(--muted);
+      padding: 8px 16px;
+      border-radius: 10px;
+      font-size: 0.65rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      cursor: pointer;
+      display: none;
+      align-items: center;
+      gap: 6px;
+      margin: 40px auto 30px;
+      transition: all 0.2s;
+    }
+    .reset-btn.visible { display: flex; }
+    .reset-btn:hover { color: var(--fg); border-color: var(--fg); }
   </style>
 </head>
 <body>
@@ -836,6 +890,10 @@
         <button class="batch-btn primary" id="batchActionBtn" onclick="onBatchAction()">Download</button>
       </div>
     </div>
+
+    <button id="resetSessionBtn" class="reset-btn" onclick="resetSession()">
+      <i data-lucide="rotate-ccw" style="width:14px;height:14px"></i> Reset Session
+    </button>
 
     <div id="history-section" class="history-section">
       <h3>Recent Downloads</h3>
@@ -910,8 +968,18 @@
             ${item.thumbnail ? `<img src="${item.thumbnail}" alt="">` : `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:1.5rem">?</div>`}
           </div>
           <div class="history-title">${esc(item.title || 'Untitled')}</div>
+          <button class="remove-history-btn" onclick="removeHistoryItem(${idx}, event)" title="Remove item"><i data-lucide="x" style="width:12px;height:12px"></i></button>
         </div>
       `).join('');
+      lucide.createIcons();
+    }
+
+    function removeHistoryItem(idx, e) {
+      if(e) e.stopPropagation();
+      const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
+      history.splice(idx, 1);
+      localStorage.setItem('reclip-history', JSON.stringify(history));
+      renderHistory();
     }
 
     function addToHistory(card) {
@@ -1099,9 +1167,17 @@
     updateBatchBar();
     lucide.createIcons();
 
+    document.getElementById('urls').addEventListener('input', e => {
+      localStorage.setItem('reclip-urls', e.target.value);
+      updateResetButton();
+    });
+
     document.getElementById('urls').addEventListener('keydown', e => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); }
     });
+    
+    // Restore search bar state
+    document.getElementById('urls').value = localStorage.getItem('reclip-urls') || '';
 
     function isBusy() {
       return cardData.some(c => c.status === 'downloading' || c.status === 'loading');
@@ -1145,18 +1221,23 @@
               cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
               renderCard(idx);
             } else if (data.is_list) {
+              const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
               // Replace the loading card with multiple selection cards
               cardData.splice(idx, 1);
               data.entries.forEach(entry => {
+                const isDup = history.some(h => h.url === entry.url);
                 cardData.push({
                   ...entry,
                   status: 'selection',
-                  selected: false
+                  selected: !isDup,
+                  isDuplicate: isDup
                 });
               });
               renderAllCards();
               updateBatchBar();
             } else {
+              const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
+              const isDup = history.some(h => h.url === data.url);
               cardData[idx] = {
                 ...cardData[idx],
                 status: 'ready',
@@ -1166,6 +1247,8 @@
                 uploader: data.uploader || '',
                 formats: data.formats || [],
                 selectedFormatId: data.formats?.[0]?.id || null,
+                selected: !isDup,
+                isDuplicate: isDup
               };
               renderCard(idx);
             }
@@ -1276,10 +1359,14 @@
           if (data.error) {
             cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
           } else {
+            const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
+            const isDup = history.some(h => h.url === data.url);
             cardData[idx] = {
+              ...cardData[idx],
               ...data,
               status: 'ready',
-              selected: true,
+              selected: !isDup,
+              isDuplicate: isDup,
               selectedFormatId: data.formats?.[0]?.id || null,
             };
           }
@@ -1310,8 +1397,31 @@
     }
 
     function toggleSelect(idx) {
+      if(isBusy() && (cardData[idx].status === 'downloading' || cardData[idx].status === 'loading')) return;
       cardData[idx].selected = !cardData[idx].selected;
       updateBatchBar();
+    }
+
+    function resetSession() {
+      document.getElementById('urls').value = '';
+      localStorage.removeItem('reclip-urls');
+      cardData = [];
+      document.getElementById('cards').innerHTML = '';
+      currentFormat = 'video';
+      document.querySelectorAll('.pill').forEach(b => b.classList.remove('active'));
+      document.querySelector('.pill[data-format="video"]').classList.add('active'); 
+      updateBatchControls();
+      updateResetButton();
+    }
+    
+    function updateResetButton() {
+      const btn = document.getElementById('resetSessionBtn');
+      const urls = document.getElementById('urls').value.trim();
+      if (cardData.length > 0 || urls.length > 0) {
+        btn.classList.add('visible');
+      } else {
+        btn.classList.remove('visible');
+      }
     }
 
     function renderCard(idx) {
@@ -1373,6 +1483,10 @@
         thumbHtml = `<img src="${c.thumbnail}" alt="">`;
       } else {
         thumbHtml = `<div class="no-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2"/><circle cx="8" cy="8" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div>`;
+      }
+      
+      if (c.isDuplicate) {
+         thumbHtml += `<div class="dup-badge">Downloaded</div>`;
       }
 
       let qualityChips = '';

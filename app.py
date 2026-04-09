@@ -14,7 +14,7 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 jobs = {}
 
 
-def run_download(job_id, url, format_choice, format_id):
+def run_download(job_id, url, format_choice, format_id, metadata=None, browser=None):
     job = jobs[job_id]
     out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
     # [download]  10.0% of 100.00MiB at 10.00MiB/s ETA 00:09
@@ -26,6 +26,19 @@ def run_download(job_id, url, format_choice, format_id):
     job["total_size"] = "calculating..."
 
     cmd = ["yt-dlp", "--newline", "--no-playlist", "-o", out_template]
+
+    if browser:
+        cmd += ["--cookies-from-browser", browser]
+
+    if metadata:
+        if metadata.get("title"):
+            cmd += ["--parse-metadata", f"{metadata['title']}:title"]
+        if metadata.get("artist"):
+            cmd += ["--parse-metadata", f"{metadata['artist']}:artist"]
+        if metadata.get("album"):
+            cmd += ["--parse-metadata", f"{metadata['album']}:album"]
+        # Add metadata to file
+        cmd += ["--add-metadata"]
 
     if format_choice == "audio":
         cmd += ["-x", "--audio-format", "mp3"]
@@ -111,38 +124,93 @@ def get_info():
     if not url:
         return jsonify({"error": "No URL provided"}), 400
 
-    cmd = ["yt-dlp", "--no-playlist", "-j", url]
+    url = data.get("url", "").strip()
+    browser = data.get("browser")
+    if not url:
+        return jsonify({"error": "No URL provided"}), 400
+
+    # Search if not a URL
+    is_search = not (url.startswith("http://") or url.startswith("https://"))
+    common_opts = ["--no-playlist", "-j"]
+    if browser:
+        common_opts += ["--cookies-from-browser", browser]
+
+    if is_search:
+        search_query = f"ytsearch5:{url}"
+        cmd = ["yt-dlp", "--flat-playlist"] + common_opts + [search_query]
+    else:
+        # Check if it's a playlist or a single video
+        cmd = ["yt-dlp", "--flat-playlist"] + common_opts + [url]
+
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if result.returncode != 0:
-            return jsonify({"error": result.stderr.strip().split("\n")[-1]}), 400
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        entries = []
+        stdout, stderr = process.communicate(timeout=60)
+        
+        if process.returncode != 0:
+            return jsonify({"error": stderr.strip().split("\n")[-1] or "Failed to fetch info"}), 400
 
-        info = json.loads(result.stdout)
+        for line in stdout.strip().split("\n"):
+            if not line: continue
+            try:
+                entry = json.loads(line)
+                # yt-dlp might return an entry for the playlist itself or for videos
+                if entry.get("_type") == "playlist":
+                    # If it's the playlist root, it might have 'entries' if flat-playlist didn't flatten enough
+                    # but usually with flat-playlist it returns multiple lines of _type: url
+                    continue
+                
+                info = {
+                    "id": entry.get("id"),
+                    "url": entry.get("webpage_url") or entry.get("url"),
+                    "title": entry.get("title"),
+                    "thumbnail": entry.get("thumbnail") or (entry.get("thumbnails")[0]["url"] if entry.get("thumbnails") else ""),
+                    "duration": entry.get("duration"),
+                    "uploader": entry.get("uploader"),
+                }
+                entries.append(info)
+            except:
+                continue
 
-        # Build quality options — keep best format per resolution
-        best_by_height = {}
-        for f in info.get("formats", []):
-            height = f.get("height")
-            if height and f.get("vcodec", "none") != "none":
-                tbr = f.get("tbr") or 0
-                if height not in best_by_height or tbr > (best_by_height[height].get("tbr") or 0):
-                    best_by_height[height] = f
+        if not entries:
+            return jsonify({"error": "No results found"}), 400
 
-        formats = []
-        for height, f in best_by_height.items():
-            formats.append({
-                "id": f["format_id"],
-                "label": f"{height}p",
-                "height": height,
-            })
-        formats.sort(key=lambda x: x["height"], reverse=True)
+        # If it's a single non-search URL and we only got one entry, 
+        # we might want more detailed info (like formats)
+        if not is_search and len(entries) == 1:
+            full_cmd = ["yt-dlp", "--no-playlist", "-j", entries[0]["url"]]
+            if browser:
+                full_cmd += ["--cookies-from-browser", browser]
+            result = subprocess.run(full_cmd, capture_output=True, text=True, timeout=60)
+            if result.returncode == 0:
+                full_info = json.loads(result.stdout)
+                
+                # Build quality options
+                best_by_height = {}
+                for f in full_info.get("formats", []):
+                    height = f.get("height")
+                    if height and f.get("vcodec", "none") != "none":
+                        tbr = f.get("tbr") or 0
+                        if height not in best_by_height or tbr > (best_by_height[height].get("tbr") or 0):
+                            best_by_height[height] = f
+
+                formats = []
+                for height, f in best_by_height.items():
+                    formats.append({"id": f["format_id"], "label": f"{height}p", "height": height})
+                formats.sort(key=lambda x: x["height"], reverse=True)
+                
+                return jsonify({
+                    "is_list": False,
+                    "title": full_info.get("title"),
+                    "thumbnail": full_info.get("thumbnail"),
+                    "duration": full_info.get("duration"),
+                    "uploader": full_info.get("uploader"),
+                    "formats": formats
+                })
 
         return jsonify({
-            "title": info.get("title", ""),
-            "thumbnail": info.get("thumbnail", ""),
-            "duration": info.get("duration"),
-            "uploader": info.get("uploader", ""),
-            "formats": formats,
+            "is_list": True,
+            "entries": entries
         })
     except subprocess.TimeoutExpired:
         return jsonify({"error": "Timed out fetching video info"}), 400
@@ -157,6 +225,8 @@ def start_download():
     format_choice = data.get("format", "video")
     format_id = data.get("format_id")
     title = data.get("title", "")
+    metadata = data.get("metadata")
+    browser = data.get("browser")
 
     if not url:
         return jsonify({"error": "No URL provided"}), 400
@@ -164,7 +234,7 @@ def start_download():
     job_id = uuid.uuid4().hex[:10]
     jobs[job_id] = {"status": "downloading", "url": url, "title": title}
 
-    thread = threading.Thread(target=run_download, args=(job_id, url, format_choice, format_id))
+    thread = threading.Thread(target=run_download, args=(job_id, url, format_choice, format_id, metadata, browser))
     thread.daemon = True
     thread.start()
 

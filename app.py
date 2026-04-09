@@ -112,6 +112,14 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
         job["error"] = str(e)
 
 
+def format_size(b):
+    if not b: return ""
+    for unit in ['', 'K', 'M', 'G']:
+        if b < 1024: return f"{b:.1f}{unit}B"
+        b /= 1024
+    return f"{b:.1f}TB"
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -185,6 +193,11 @@ def get_info():
             if result.returncode == 0:
                 full_info = json.loads(result.stdout)
                 
+                # Get best audio size to add to video size for accurate totals
+                audio_formats = [f for f in full_info.get("formats", []) if f.get("acodec") != "none" and f.get("vcodec") == "none"]
+                best_audio = max(audio_formats, key=lambda x: x.get("tbr") or 0) if audio_formats else None
+                audio_size = (best_audio.get("filesize") or best_audio.get("filesize_approx") or 0) if best_audio else 0
+
                 # Build quality options
                 best_by_height = {}
                 for f in full_info.get("formats", []):
@@ -196,7 +209,15 @@ def get_info():
 
                 formats = []
                 for height, f in best_by_height.items():
-                    formats.append({"id": f["format_id"], "label": f"{height}p", "height": height})
+                    f_size = (f.get("filesize") or f.get("filesize_approx") or 0)
+                    total_size = f_size + audio_size
+                    size_label = format_size(total_size) if total_size > 0 else "size unknown"
+                    formats.append({
+                        "id": f["format_id"], 
+                        "label": f"{height}p", 
+                        "height": height,
+                        "size": size_label
+                    })
                 formats.sort(key=lambda x: x["height"], reverse=True)
                 
                 return jsonify({
@@ -205,7 +226,8 @@ def get_info():
                     "thumbnail": full_info.get("thumbnail"),
                     "duration": full_info.get("duration"),
                     "uploader": full_info.get("uploader"),
-                    "formats": formats
+                    "formats": formats,
+                    "url": full_info.get("webpage_url") or entries[0]["url"]
                 })
 
         return jsonify({

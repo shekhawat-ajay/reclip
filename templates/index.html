@@ -1103,6 +1103,10 @@
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); }
     });
 
+    function isBusy() {
+      return cardData.some(c => c.status === 'downloading' || c.status === 'loading');
+    }
+
     async function go() {
       const urls = parseUrls(document.getElementById('urls').value);
       const isSearch = !urls.length && document.getElementById('urls').value.trim().length > 0;
@@ -1182,7 +1186,25 @@
     function renderAllCards() {
       document.getElementById('cards').innerHTML = '';
       cardData.forEach((_, i) => renderCard(i));
+      updateBatchControls();
+    }
+
+    function updateBatchControls() {
+      const busy = isBusy();
+      const goBtn = document.getElementById('goBtn');
+      const pills = document.querySelectorAll('.pill');
+      
+      goBtn.disabled = busy;
+      pills.forEach(p => p.disabled = busy);
+      
       updateBatchBar();
+      
+      // Explicitly lock/unlock DOM elements without replacing innerHTML
+      document.querySelectorAll('.card').forEach(card => {
+        card.querySelectorAll('.card-select input, .card-dl-btn, .edit-meta-btn, .metadata-input').forEach(el => {
+          el.disabled = busy;
+        });
+      });
     }
 
     function updateBatchBar() {
@@ -1200,17 +1222,21 @@
         return;
       }
 
+      const busy = isBusy();
       bar.style.display = 'flex';
       info.textContent = `${selected} of ${total} selected`;
 
       if (hasSelection) {
         btn.textContent = 'Fetch Info';
-        btn.disabled = selected === 0;
+        btn.disabled = selected === 0 || busy;
       } else {
         const canDownload = cardData.filter(c => c.selected && (c.status === 'ready' || c.status === 'error')).length;
         btn.textContent = `Download (${canDownload})`;
-        btn.disabled = canDownload === 0;
+        btn.disabled = canDownload === 0 || busy;
       }
+      
+      // Also handle Select All/None buttons
+      bar.querySelectorAll('.batch-btn:not(.primary)').forEach(b => b.disabled = busy);
     }
 
     function selectAll(val) {
@@ -1239,6 +1265,7 @@
       for (const idx of selectedIndices) {
         cardData[idx] = { url: cardData[idx].url, status: 'loading' };
         renderCard(idx);
+        updateBatchControls();
         try {
           const res = await fetch('/api/info', {
             method: 'POST',
@@ -1261,7 +1288,7 @@
         }
         renderCard(idx);
       }
-      updateBatchBar();
+      updateBatchControls();
     }
 
     async function dlBatch() {
@@ -1271,13 +1298,15 @@
       const btn = document.getElementById('batchActionBtn');
       btn.disabled = true;
 
+      let current = 1;
       for (const idx of selected) {
-        btn.textContent = `Downloading ${cardData.indexOf(cardData[idx]) + 1}...`; // Not quite right but ok
+        btn.textContent = `Downloading ${current} of ${selected.length}...`;
         await dlCard(idx);
+        current++;
       }
       
       btn.disabled = false;
-      updateBatchBar();
+      updateBatchControls();
     }
 
     function toggleSelect(idx) {
@@ -1329,10 +1358,12 @@
       // Ready / downloading / done / error / selection states
       el.className = 'card';
       const isAudio = currentFormat === 'audio';
+      const busy = isBusy();
 
       let selectHtml = '';
       if (c.status === 'selection' || c.status === 'ready' || c.status === 'done' || c.status === 'error') {
-        selectHtml = `<div class="card-select"><input type="checkbox" ${c.selected ? 'checked' : ''} onchange="toggleSelect(${idx})"></div>`;
+        const canSelect = c.status !== 'downloading' && c.status !== 'loading';
+        selectHtml = `<div class="card-select"><input type="checkbox" ${c.selected ? 'checked' : ''} onchange="toggleSelect(${idx})" ${canSelect && !busy ? '' : 'disabled'}></div>`;
       }
 
       let thumbHtml;
@@ -1358,8 +1389,8 @@
       if (c.status === 'selection') {
         actionHtml = `<span class="card-status" style="text-transform:uppercase;font-size:0.6rem;letter-spacing:0.05em">Select to fetch info</span>`;
       } else if (c.status === 'ready') {
-        actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download</button>${qualityChips}
-          <button class="edit-meta-btn" onclick="toggleMeta(${idx})">
+        actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})" ${busy ? 'disabled' : ''}>Download</button>${qualityChips}
+          <button class="edit-meta-btn" onclick="toggleMeta(${idx})" ${busy ? 'disabled' : ''}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 113 3L12 15l-4 1 1-4 9.5-9.5z"/></svg> Edit Info
           </button>`;
         
@@ -1367,16 +1398,16 @@
           <div id="meta-${idx}" class="metadata-box">
             <div class="metadata-field">
               <label>Title</label>
-              <input type="text" class="metadata-input" id="meta-title-${idx}" value="${esc(c.title)}" oninput="updateMeta(${idx}, 'title', this.value)">
+              <input type="text" class="metadata-input" id="meta-title-${idx}" value="${esc(c.title)}" oninput="updateMeta(${idx}, 'title', this.value)" ${busy ? 'disabled' : ''}>
             </div>
             ${isAudio ? `
             <div class="metadata-field">
               <label>Artist</label>
-              <input type="text" class="metadata-input" id="meta-artist-${idx}" value="${esc(c.uploader)}" oninput="updateMeta(${idx}, 'artist', this.value)">
+              <input type="text" class="metadata-input" id="meta-artist-${idx}" value="${esc(c.uploader)}" oninput="updateMeta(${idx}, 'artist', this.value)" ${busy ? 'disabled' : ''}>
             </div>
             <div class="metadata-field">
               <label>Album</label>
-              <input type="text" class="metadata-input" id="meta-album-${idx}" placeholder="Optional Album" oninput="updateMeta(${idx}, 'album', this.value)">
+              <input type="text" class="metadata-input" id="meta-album-${idx}" placeholder="Optional Album" oninput="updateMeta(${idx}, 'album', this.value)" ${busy ? 'disabled' : ''}>
             </div>
             ` : ''}
           </div>
@@ -1394,10 +1425,10 @@
           </div>
         `;
       } else if (c.status === 'done') {
-        actionHtml = `<button class="card-dl-btn done" onclick="saveCard(${idx})">Save</button>
+        actionHtml = `<button class="card-dl-btn done" onclick="saveCard(${idx})" ${busy ? 'disabled' : ''}>Save</button>
           <span class="card-status done">${esc(c.filename || '')}</span>`;
       } else if (c.status === 'error') {
-        actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Retry</button>
+        actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})" ${busy ? 'disabled' : ''}>Retry</button>
           <span class="card-status error">${esc(friendlyError(c.error || 'Download failed'))}</span>`;
       }
 
@@ -1436,6 +1467,7 @@
         c.status = 'downloading';
         c.error = null;
         renderCard(idx);
+        updateBatchControls();
 
         try {
           const res = await fetch('/api/download', {
@@ -1455,6 +1487,7 @@
             c.status = 'error';
             c.error = data.error;
             renderCard(idx);
+            updateBatchControls();
             resolve();
             return;
           }
@@ -1473,12 +1506,14 @@
                 saveCard(idx);
                 notify('Download Ready', `Finished: ${c.title || c.filename}`);
                 addToHistory(c);
+                updateBatchControls();
                 resolve();
               } else if (data.status === 'error') {
                 clearInterval(iv);
                 c.status = 'error';
                 c.error = data.error;
                 renderCard(idx);
+                updateBatchControls();
                 resolve();
               } else if (data.status === 'downloading') {
                 c.percent = data.percent;
@@ -1492,6 +1527,7 @@
               c.status = 'error';
               c.error = 'Lost connection to server';
               renderCard(idx);
+              updateBatchControls();
               resolve();
             }
           }, 1000);
@@ -1500,6 +1536,7 @@
           c.status = 'error';
           c.error = err.message;
           renderCard(idx);
+          updateBatchControls();
           resolve();
         }
       });

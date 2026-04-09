@@ -32,11 +32,11 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
 
     if metadata:
         if metadata.get("title"):
-            cmd += ["--parse-metadata", f"{metadata['title']}:title"]
+            cmd += ["--replace-in-metadata", "title", ".*", metadata["title"]]
         if metadata.get("artist"):
-            cmd += ["--parse-metadata", f"{metadata['artist']}:artist"]
+            cmd += ["--replace-in-metadata", "artist", ".*", metadata["artist"]]
         if metadata.get("album"):
-            cmd += ["--parse-metadata", f"{metadata['album']}:album"]
+            cmd += ["--replace-in-metadata", "album", ".*", metadata["album"]]
         # Add metadata to file
         cmd += ["--add-metadata"]
 

@@ -7,7 +7,7 @@
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="https://unpkg.com/lucide@0.309.0"></script>
   <style>
     :root {
       --bg: #f4f1eb;
@@ -183,6 +183,7 @@
       outline: none;
     }
     .metadata-input:focus { border-color: var(--accent); }
+    .metadata-input { font-family: 'DM Mono', monospace; }
 
     .edit-meta-btn {
       background: none;
@@ -220,7 +221,6 @@
       padding: 14px;
       background: rgba(0,0,0,0.02);
       border: 1.5px solid var(--card-border);
-      border-radius: 10px;
       border-radius: 10px;
       margin-top: 10px;
       margin-bottom: 16px;
@@ -623,12 +623,7 @@
       margin-top: 4px;
     }
 
-    /* Download all bar */
-    .dl-all-bar {
-      display: flex;
-      gap: 10px;
-      margin-top: 16px;
-    }
+    /* Download all bar — see .dl-all-bar above for sticky bar styles */
     .dl-all-btn {
       flex: 1;
       padding: 12px;
@@ -869,12 +864,18 @@
       top: 0;
       left: 0;
       width: 0%;
-      height: 4px;
-      background: linear-gradient(90deg, var(--accent), #ff9a8b);
-      z-index: 10000;
-      transition: width 0.4s cubic-bezier(0.1, 0.7, 0.1, 1);
-      box-shadow: 0 0 10px rgba(255,107,107,0.3);
+      height: 5px;
+      background: linear-gradient(90deg, var(--accent), #ff9a8b, var(--accent));
+      background-size: 200% 100%;
+      z-index: 100000;
+      transition: width 0.4s cubic-bezier(0.1, 0.7, 0.1, 1), opacity 0.3s ease;
+      box-shadow: 0 0 15px rgba(232, 93, 42, 0.4);
       display: none;
+      animation: progress-glow 2s linear infinite;
+    }
+    @keyframes progress-glow {
+      0% { background-position: 0% 50%; }
+      100% { background-position: 200% 50%; }
     }
   </style>
 </head>
@@ -1243,15 +1244,23 @@
     function updateTotalProgress(current, total) {
       const bar = document.getElementById('top-progress-bar');
       if (total === 0) {
-        bar.style.display = 'none';
-        bar.style.width = '0%';
+        bar.style.opacity = '0';
+        setTimeout(() => { if (bar.style.opacity === '0') bar.style.display = 'none'; }, 300);
         return;
       }
       bar.style.display = 'block';
-      const p = (current / total) * 100;
+      bar.style.opacity = '1';
+      // Start with a small baseline so it's visible immediately
+      const p = Math.max(2, (current / total) * 100);
       bar.style.width = p + '%';
+      
       if (p >= 100) {
-        setTimeout(() => { if (!isBusy()) bar.style.display = 'none'; }, 1000);
+        setTimeout(() => { 
+          if (!isBusy()) {
+            bar.style.opacity = '0';
+            setTimeout(() => { if (bar.style.opacity === '0') bar.style.display = 'none'; }, 300);
+          }
+        }, 1200);
       }
     }
 
@@ -1381,7 +1390,6 @@
       const total = cardData.length;
       const selected = cardData.filter(c => c.selected).length;
       const hasSelection = cardData.some(c => c.status === 'selection');
-      const hasReady = cardData.some(c => c.status === 'ready' || c.status === 'error' || c.status === 'done');
 
       if (total <= 1) {
         bar.style.display = 'none';
@@ -1682,7 +1690,7 @@
       if (isAudio) {
         thumbHtml = `<div class="no-thumb" style="color:var(--accent)"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="5 3 19 12 5 21 5 3"/></svg></div>`;
       } else if (c.thumbnail) {
-        thumbHtml = `<img src="${c.thumbnail}" alt="">`;
+        thumbHtml = `<img src="${esc(c.thumbnail)}" alt="">`;
       } else {
         thumbHtml = `<div class="no-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2"/><circle cx="8" cy="8" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div>`;
       }
@@ -1773,7 +1781,7 @@
       cardData[idx].metadata[field] = val;
     }
 
-    function renderDownloadAll() {}
+
 
     function pickFormat(idx, formatId) {
       cardData[idx].selectedFormatId = formatId;
@@ -1781,38 +1789,37 @@
     }
 
     async function dlCard(idx) {
-      return new Promise(async (resolve) => {
-        const c = cardData[idx];
-        c.status = 'downloading';
-        c.error = null;
-        renderCard(idx);
-        updateBatchControls();
+      const c = cardData[idx];
+      c.status = 'downloading';
+      c.error = null;
+      renderCard(idx);
+      updateBatchControls();
 
-        try {
-          const res = await fetch('/api/download', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              url: c.url,
-              format: currentFormat,
-              format_id: c.selectedFormatId,
-              title: (c.metadata && c.metadata.title) || c.title || '',
-              metadata: c.metadata || null,
-              browser: getSelectedBrowser()
-            }),
-          });
-          const data = await res.json();
-          if (data.error) {
-            c.status = 'error';
-            c.error = data.error;
-            renderCard(idx);
-            updateBatchControls();
-            resolve();
-            return;
-          }
-          c.jobId = data.job_id;
-          
-          // Internal polling loop that resolves the promise
+      try {
+        const res = await fetch('/api/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: c.url,
+            format: currentFormat,
+            format_id: c.selectedFormatId,
+            title: (c.metadata && c.metadata.title) || c.title || '',
+            metadata: c.metadata || null,
+            browser: getSelectedBrowser()
+          }),
+        });
+        const data = await res.json();
+        if (data.error) {
+          c.status = 'error';
+          c.error = data.error;
+          renderCard(idx);
+          updateBatchControls();
+          return;
+        }
+        c.jobId = data.job_id;
+
+        // Poll for status until done or error
+        await new Promise(resolve => {
           const iv = setInterval(async () => {
             try {
               const res = await fetch(`/api/status/${c.jobId}`);
@@ -1850,15 +1857,13 @@
               resolve();
             }
           }, 1000);
-
-        } catch (err) {
-          c.status = 'error';
-          c.error = err.message;
-          renderCard(idx);
-          updateBatchControls();
-          resolve();
-        }
-      });
+        });
+      } catch (err) {
+        c.status = 'error';
+        c.error = err.message;
+        renderCard(idx);
+        updateBatchControls();
+      }
     }
 
 

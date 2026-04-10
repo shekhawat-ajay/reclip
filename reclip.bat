@@ -31,7 +31,7 @@ if not exist "venv\" (
     echo Setting up virtual environment...
     python -m venv venv
     call "venv\Scripts\activate.bat"
-    pip install -q flask yt-dlp
+    pip install -q flask yt-dlp waitress
 ) else (
     call "venv\Scripts\activate.bat"
 )

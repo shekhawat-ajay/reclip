@@ -1,5 +1,7 @@
 import os
 import re
+import sys
+import time
 import uuid
 import glob
 import json
@@ -12,8 +14,39 @@ app = Flask(__name__)
 DOWNLOAD_DIR = os.path.join(os.path.dirname(__file__), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
+JOB_TTL = 3600  # 1 hour
+MAX_JOBS = 50
 jobs = {}
 active_processes = {}
+
+
+def cleanup_jobs():
+    """Remove completed/errored jobs older than JOB_TTL and their files."""
+    now = time.time()
+    expired = [jid for jid, j in jobs.items()
+               if j.get("status") in ("done", "error")
+               and now - j.get("created", now) > JOB_TTL]
+    for jid in expired:
+        # Clean up server-side files
+        for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{jid}.*")):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        jobs.pop(jid, None)
+    # Hard cap: if still too many, drop oldest completed
+    if len(jobs) > MAX_JOBS:
+        completed = sorted(
+            [(jid, j) for jid, j in jobs.items() if j.get("status") in ("done", "error")],
+            key=lambda x: x[1].get("created", 0)
+        )
+        for jid, _ in completed[:len(jobs) - MAX_JOBS]:
+            for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{jid}.*")):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            jobs.pop(jid, None)
 
 
 def run_download(job_id, url, format_choice, format_id, metadata=None, browser=None):
@@ -52,7 +85,10 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
     cmd.append(url)
 
     try:
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        popen_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        if sys.platform == 'win32':
+            popen_kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
+        process = subprocess.Popen(cmd, **popen_kwargs)
         active_processes[job_id] = process
         
         for line in process.stdout:
@@ -108,6 +144,7 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
     except subprocess.TimeoutExpired:
         if 'process' in locals():
             process.kill()
+        active_processes.pop(job_id, None)
         job["status"] = "error"
         job["error"] = "Download timed out (5 min limit)"
     except Exception as e:
@@ -134,10 +171,6 @@ def index():
 @app.route("/api/info", methods=["POST"])
 def get_info():
     data = request.json
-    url = data.get("url", "").strip()
-    if not url:
-        return jsonify({"error": "No URL provided"}), 400
-
     url = data.get("url", "").strip()
     browser = data.get("browser")
     if not url:
@@ -188,7 +221,7 @@ def get_info():
                         "uploader": entry.get("uploader"),
                     }
                     entries.append(info)
-                except:
+                except (json.JSONDecodeError, KeyError, TypeError):
                     continue
         finally:
             if fetch_id:
@@ -279,8 +312,9 @@ def start_download():
     if not url:
         return jsonify({"error": "No URL provided"}), 400
 
+    cleanup_jobs()
     job_id = uuid.uuid4().hex[:10]
-    jobs[job_id] = {"status": "downloading", "url": url, "title": title}
+    jobs[job_id] = {"status": "downloading", "url": url, "title": title, "created": time.time()}
 
     thread = threading.Thread(target=run_download, args=(job_id, url, format_choice, format_id, metadata, browser))
     thread.daemon = True

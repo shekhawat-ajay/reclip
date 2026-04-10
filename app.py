@@ -6,6 +6,7 @@ import json
 import subprocess
 import threading
 from flask import Flask, request, jsonify, send_file, render_template
+from waitress import serve
 
 app = Flask(__name__)
 DOWNLOAD_DIR = os.path.join(os.path.dirname(__file__), "downloads")
@@ -339,4 +340,6 @@ def cancel_download(job_id):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8899))
     host = os.environ.get("HOST", "127.0.0.1")
-    app.run(host=host, port=port)
+    print(f"\n  ReClip Version 1.0 is live at http://{host}:{port}")
+    print("  Ready for action. Press CTRL+C to stop.\n")
+    serve(app, host=host, port=port, threads=8)

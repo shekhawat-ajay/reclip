@@ -863,9 +863,23 @@
     .reset-btn.visible { display: flex; }
     .reset-btn:hover:not(:disabled) { color: var(--fg); border-color: var(--fg); }
     .reset-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    /* Total Progress Bar */
+    #top-progress-bar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 0%;
+      height: 4px;
+      background: linear-gradient(90deg, var(--accent), #ff9a8b);
+      z-index: 10000;
+      transition: width 0.4s cubic-bezier(0.1, 0.7, 0.1, 1);
+      box-shadow: 0 0 10px rgba(255,107,107,0.3);
+      display: none;
+    }
   </style>
 </head>
 <body>
+  <div id="top-progress-bar"></div>
   <div id="drop-overlay" class="drop-overlay">
     <div class="drop-msg">Drop links to add</div>
   </div>
@@ -1226,6 +1240,21 @@
       return cardData.some(c => c.status === 'downloading' || c.status === 'loading');
     }
 
+    function updateTotalProgress(current, total) {
+      const bar = document.getElementById('top-progress-bar');
+      if (total === 0) {
+        bar.style.display = 'none';
+        bar.style.width = '0%';
+        return;
+      }
+      bar.style.display = 'block';
+      const p = (current / total) * 100;
+      bar.style.width = p + '%';
+      if (p >= 100) {
+        setTimeout(() => { if (!isBusy()) bar.style.display = 'none'; }, 1000);
+      }
+    }
+
     async function go() {
       const urls = parseUrls(document.getElementById('urls').value);
       const isSearch = !urls.length && document.getElementById('urls').value.trim().length > 0;
@@ -1245,11 +1274,14 @@
       cardData = [];
       stopBatch = false;
       updateBatchBar();
+      updateTotalProgress(0, 0);
 
       try {
         const inputs = isSearch ? [query] : urls;
+        updateTotalProgress(0, inputs.length);
         for (let i = 0; i < inputs.length; i++) {
           if (stopBatch) break;
+          updateTotalProgress(i, inputs.length);
           const urlOrQuery = inputs[i];
           const idx = cardData.length;
           const fetchId = Math.random().toString(16).slice(2, 12);
@@ -1307,7 +1339,7 @@
             renderCard(idx);
           }
         }
-
+        updateTotalProgress(inputs.length, inputs.length);
         updateBatchBar();
       } finally {
         btn.disabled = false;
@@ -1406,11 +1438,14 @@
       btn.disabled = true;
       btn.textContent = 'Fetching...';
       stopBatch = false;
+      updateTotalProgress(0, selectedIndices.length);
 
       // We handle them sequentially for cleaner UI updates
+      let currentIdx = 0;
       for (const idx of selectedIndices) {
         if (stopBatch) break;
         
+        updateTotalProgress(currentIdx, selectedIndices.length);
         const fetchId = Math.random().toString(16).slice(2, 12);
         cardData[idx] = { url: cardData[idx].url, status: 'loading', fetchId };
         renderCard(idx);
@@ -1450,7 +1485,9 @@
           }
         }
         renderCard(idx);
+        currentIdx++;
       }
+      updateTotalProgress(selectedIndices.length, selectedIndices.length);
       stopBatch = false;
       updateBatchControls();
     }
@@ -1463,14 +1500,17 @@
       btn.disabled = true;
       stopBatch = false;
 
-      let current = 1;
+      let current = 0;
+      updateTotalProgress(0, selected.length);
       for (const idx of selected) {
         if (stopBatch) break;
-        btn.textContent = `Downloading ${current} of ${selected.length}...`;
+        updateTotalProgress(current, selected.length);
+        btn.textContent = `Downloading ${current + 1} of ${selected.length}...`;
         await dlCard(idx);
         current++;
       }
       
+      updateTotalProgress(selected.length, selected.length);
       stopBatch = false;
       btn.disabled = false;
       updateBatchControls();
@@ -1543,6 +1583,7 @@
           c.status = 'error';
         }
         c.error = 'Cancelled by user';
+        updateTotalProgress(0, 0); // Clear top bar on cancel
         renderCard(idx);
         updateBatchControls();
       } catch (err) {

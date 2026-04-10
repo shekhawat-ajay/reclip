@@ -647,6 +647,39 @@
     .dl-all-btn:hover { background: #2d2d2a; }
     .dl-all-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
+    /* New Cancellation Styles */
+    .stop-btn {
+      background: var(--error);
+      color: #fff;
+      border: none;
+      padding: 8px 16px;
+      border-radius: 8px;
+      font-size: 0.65rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      cursor: pointer;
+      display: none;
+      align-items: center;
+      gap: 6px;
+    }
+    .stop-btn:hover { background: #ab3232; }
+    
+    .card-cancel-btn {
+       background: rgba(196, 61, 61, 0.1);
+       border: 1.5px solid rgba(196, 61, 61, 0.2);
+       color: var(--error);
+       padding: 4px 10px;
+       border-radius: 6px;
+       font-size: 0.6rem;
+       text-transform: uppercase;
+       letter-spacing: 0.04em;
+       cursor: pointer;
+       margin-left: 10px;
+       transition: all 0.2s;
+       vertical-align: middle;
+    }
+    .card-cancel-btn:hover { background: var(--error); color: #fff; border-color: var(--error); }
+
     .spin {
       display: inline-block;
       width: 10px; height: 10px;
@@ -822,11 +855,14 @@
       display: none;
       align-items: center;
       gap: 6px;
-      margin: 40px auto 30px;
+      margin: 20px auto 10px;
       transition: all 0.2s;
+      z-index: 100;
+      position: relative;
     }
     .reset-btn.visible { display: flex; }
-    .reset-btn:hover { color: var(--fg); border-color: var(--fg); }
+    .reset-btn:hover:not(:disabled) { color: var(--fg); border-color: var(--fg); }
+    .reset-btn:disabled { opacity: 0.4; cursor: not-allowed; }
   </style>
 </head>
 <body>
@@ -880,6 +916,10 @@
       </div>
       <button class="fetch-btn" id="goBtn" onclick="go()">Fetch</button>
     </div>
+    
+    <button id="resetSessionBtn" class="reset-btn" onclick="resetSession()">
+      <i data-lucide="rotate-ccw" style="width:14px;height:14px"></i> Reset Session
+    </button>
 
     <div id="cards" class="cards"></div>
 
@@ -889,12 +929,12 @@
         <button class="batch-btn" onclick="selectAll(true)">All</button>
         <button class="batch-btn" onclick="selectAll(false)">None</button>
         <button class="batch-btn primary" id="batchActionBtn" onclick="onBatchAction()">Download</button>
+        <button class="stop-btn" id="stopBatchBtn" onclick="stopCurrentBatch()">
+          <span class="spin" style="width:8px;height:8px;border-width:1.5px"></span> Stop Batch
+        </button>
       </div>
     </div>
 
-    <button id="resetSessionBtn" class="reset-btn" onclick="resetSession()">
-      <i data-lucide="rotate-ccw" style="width:14px;height:14px"></i> Reset Session
-    </button>
 
     <div id="history-section" class="history-section">
       <h3>Recent Downloads</h3>
@@ -949,6 +989,7 @@
   <script>
     let currentFormat = 'video';
     let cardData = [];
+    let stopBatch = false;
     const MAX_HISTORY = 10;
 
     // History logic
@@ -1179,6 +1220,7 @@
     
     // Restore search bar state
     document.getElementById('urls').value = localStorage.getItem('reclip-urls') || '';
+    updateResetButton();
 
     function isBusy() {
       return cardData.some(c => c.status === 'downloading' || c.status === 'loading');
@@ -1201,21 +1243,28 @@
 
       container.innerHTML = '';
       cardData = [];
+      stopBatch = false;
       updateBatchBar();
 
       try {
         const inputs = isSearch ? [query] : urls;
         for (let i = 0; i < inputs.length; i++) {
+          if (stopBatch) break;
           const urlOrQuery = inputs[i];
           const idx = cardData.length;
-          cardData.push({ url: urlOrQuery, status: 'loading' });
+          const fetchId = Math.random().toString(16).slice(2, 12);
+          cardData.push({ url: urlOrQuery, status: 'loading', fetchId });
           renderCard(idx);
 
           try {
             const res = await fetch('/api/info', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ url: urlOrQuery, browser: getSelectedBrowser() }),
+              body: JSON.stringify({ 
+                url: urlOrQuery, 
+                browser: getSelectedBrowser(),
+                fetch_id: fetchId
+              }),
             });
             const data = await res.json();
             if (data.error) {
@@ -1280,6 +1329,7 @@
       
       goBtn.disabled = busy;
       pills.forEach(p => p.disabled = busy);
+      document.getElementById('resetSessionBtn').disabled = busy;
       
       updateBatchBar();
       
@@ -1321,6 +1371,17 @@
       
       // Also handle Select All/None buttons
       bar.querySelectorAll('.batch-btn:not(.primary)').forEach(b => b.disabled = busy);
+      
+      const stopBtn = document.getElementById('stopBatchBtn');
+      if (busy) {
+        btn.style.display = 'none';
+        stopBtn.style.display = 'flex';
+      } else {
+        btn.style.display = 'block';
+        stopBtn.style.display = 'none';
+      }
+
+      updateResetButton();
     }
 
     function selectAll(val) {
@@ -1344,21 +1405,33 @@
       const btn = document.getElementById('batchActionBtn');
       btn.disabled = true;
       btn.textContent = 'Fetching...';
+      stopBatch = false;
 
       // We handle them sequentially for cleaner UI updates
       for (const idx of selectedIndices) {
-        cardData[idx] = { url: cardData[idx].url, status: 'loading' };
+        if (stopBatch) break;
+        
+        const fetchId = Math.random().toString(16).slice(2, 12);
+        cardData[idx] = { url: cardData[idx].url, status: 'loading', fetchId };
         renderCard(idx);
         updateBatchControls();
+        
         try {
           const res = await fetch('/api/info', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: cardData[idx].url, browser: getSelectedBrowser() }),
+            body: JSON.stringify({ 
+              url: cardData[idx].url, 
+              browser: getSelectedBrowser(),
+              fetch_id: fetchId
+            }),
           });
           const data = await res.json();
           if (data.error) {
-            cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
+            // Check if status was already set to error by cancelDownload
+            if (cardData[idx].status === 'loading') {
+              cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
+            }
           } else {
             const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
             const isDup = history.some(h => h.url === data.url);
@@ -1372,10 +1445,13 @@
             };
           }
         } catch (err) {
-          cardData[idx] = { ...cardData[idx], status: 'info-error', error: err.message };
+          if (cardData[idx].status === 'loading') {
+            cardData[idx] = { ...cardData[idx], status: 'info-error', error: err.message };
+          }
         }
         renderCard(idx);
       }
+      stopBatch = false;
       updateBatchControls();
     }
 
@@ -1385,16 +1461,93 @@
 
       const btn = document.getElementById('batchActionBtn');
       btn.disabled = true;
+      stopBatch = false;
 
       let current = 1;
       for (const idx of selected) {
+        if (stopBatch) break;
         btn.textContent = `Downloading ${current} of ${selected.length}...`;
         await dlCard(idx);
         current++;
       }
       
+      stopBatch = false;
       btn.disabled = false;
       updateBatchControls();
+    }
+
+    async function refetchCardInfo(idx) {
+      if (isBusy()) return;
+      const url = cardData[idx].url;
+      const fetchId = Math.random().toString(16).slice(2, 12);
+      
+      cardData[idx] = { url, status: 'loading', fetchId };
+      renderCard(idx);
+      updateBatchControls();
+
+      try {
+        const res = await fetch('/api/info', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, browser: getSelectedBrowser(), fetch_id: fetchId }),
+        });
+        const data = await res.json();
+        if (data.error) {
+          if (cardData[idx].status === 'loading') {
+            cardData[idx] = { url, status: 'info-error', error: data.error };
+          }
+        } else if (data.is_list) {
+            // If retry results in a list, we just update this single card to selection
+            // Or we could expand it, but single-card retry usually implies single video
+            cardData[idx] = { url, status: 'selection', title: 'Multiple results found' };
+        } else {
+            const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
+            const isDup = history.some(h => h.url === data.url);
+            cardData[idx] = {
+              ...data,
+              status: 'ready',
+              selected: !isDup,
+              isDuplicate: isDup,
+              selectedFormatId: data.formats?.[0]?.id || null,
+            };
+        }
+      } catch (err) {
+        if (cardData[idx].status === 'loading') {
+           cardData[idx] = { url, status: 'info-error', error: err.message };
+        }
+      }
+      renderCard(idx);
+      updateBatchControls();
+    }
+
+    function stopCurrentBatch() {
+      stopBatch = true;
+      // Also trigger a cancel on any currently downloading or loading card
+      const activeIdx = cardData.findIndex(c => c.status === 'downloading' || c.status === 'loading');
+      if (activeIdx !== -1) cancelDownload(activeIdx);
+    }
+
+    async function cancelDownload(idx) {
+      const c = cardData[idx];
+      const cancelId = c.jobId || c.fetchId;
+      if (!cancelId && c.status !== 'loading') return;
+      
+      try {
+        if (cancelId) {
+          await fetch(`/api/cancel/${cancelId}`, { method: 'POST' });
+        }
+        // Context-aware status update
+        if (c.status === 'loading') {
+          c.status = 'info-error';
+        } else {
+          c.status = 'error';
+        }
+        c.error = 'Cancelled by user';
+        renderCard(idx);
+        updateBatchControls();
+      } catch (err) {
+        console.error('Cancel failed:', err);
+      }
     }
 
     function toggleSelect(idx) {
@@ -1444,6 +1597,10 @@
             <div class="skeleton-line medium"></div>
             <div class="skeleton-line short"></div>
           </div>
+          <div class="card-actions">
+            <span class="card-status loading" style="font-size: 0.65rem; color: var(--muted)"><span class="spin"></span> Fetching...</span>
+            <button class="card-cancel-btn" onclick="cancelDownload(${idx})">Cancel</button>
+          </div>
         `;
         return;
       }
@@ -1461,6 +1618,9 @@
             <div class="card-title" style="color:var(--error)">Could not fetch video</div>
             <div class="card-error-msg">${esc(friendlyError(c.error || ''))}</div>
             <div class="card-error-url">${esc(c.url)}</div>
+            <div class="card-actions" style="margin-top:10px">
+              <button class="card-dl-btn" onclick="refetchCardInfo(${idx})">Retry Fetch</button>
+            </div>
           </div>
         `;
         return;
@@ -1530,7 +1690,8 @@
           </div>
         `;
       } else if (c.status === 'downloading') {
-        actionHtml = `<span class="card-status downloading"><span class="spin"></span> Downloading...</span>`;
+        actionHtml = `<span class="card-status downloading"><span class="spin"></span> Downloading...</span>
+          <button class="card-cancel-btn" onclick="cancelDownload(${idx})">Cancel</button>`;
         progressHtml = `
           <div class="progress-container">
             <div class="progress-fill" style="width: ${c.percent || 0}%"></div>

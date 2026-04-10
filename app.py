@@ -12,6 +12,7 @@ DOWNLOAD_DIR = os.path.join(os.path.dirname(__file__), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 jobs = {}
+active_processes = {}
 
 
 def run_download(job_id, url, format_choice, format_id, metadata=None, browser=None):
@@ -51,6 +52,7 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
 
     try:
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        active_processes[job_id] = process
         
         for line in process.stdout:
             match = progress_re.search(line)
@@ -63,10 +65,12 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
                 job["percent"] = 100
 
         process.wait(timeout=300)
+        active_processes.pop(job_id, None)
         
         if process.returncode != 0:
-            job["status"] = "error"
-            job["error"] = f"Exit code {process.returncode}"
+            if job["status"] == "downloading": # Don't overwrite cancelled status
+                job["status"] = "error"
+                job["error"] = f"Exit code {process.returncode}"
             return
 
         files = glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*"))
@@ -108,6 +112,7 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
     except Exception as e:
         if 'process' in locals():
             process.kill()
+        active_processes.pop(job_id, None)
         job["status"] = "error"
         job["error"] = str(e)
 
@@ -139,6 +144,7 @@ def get_info():
 
     # Search if not a URL
     is_search = not (url.startswith("http://") or url.startswith("https://"))
+    fetch_id = data.get("fetch_id")
     common_opts = ["--no-playlist", "-j"]
     if browser:
         common_opts += ["--cookies-from-browser", browser]
@@ -152,33 +158,40 @@ def get_info():
 
     try:
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        entries = []
-        stdout, stderr = process.communicate(timeout=60)
+        if fetch_id:
+            active_processes[fetch_id] = process
         
-        if process.returncode != 0:
-            return jsonify({"error": stderr.strip().split("\n")[-1] or "Failed to fetch info"}), 400
+        try:
+            entries = []
+            stdout, stderr = process.communicate(timeout=60)
+            
+            if process.returncode != 0:
+                return jsonify({"error": stderr.strip().split("\n")[-1] or "Failed to fetch info"}), 400
 
-        for line in stdout.strip().split("\n"):
-            if not line: continue
-            try:
-                entry = json.loads(line)
-                # yt-dlp might return an entry for the playlist itself or for videos
-                if entry.get("_type") == "playlist":
-                    # If it's the playlist root, it might have 'entries' if flat-playlist didn't flatten enough
-                    # but usually with flat-playlist it returns multiple lines of _type: url
+            for line in stdout.strip().split("\n"):
+                if not line: continue
+                try:
+                    entry = json.loads(line)
+                    # yt-dlp might return an entry for the playlist itself or for videos
+                    if entry.get("_type") == "playlist":
+                        # If it's the playlist root, it might have 'entries' if flat-playlist didn't flatten enough
+                        # but usually with flat-playlist it returns multiple lines of _type: url
+                        continue
+                    
+                    info = {
+                        "id": entry.get("id"),
+                        "url": entry.get("webpage_url") or entry.get("url"),
+                        "title": entry.get("title"),
+                        "thumbnail": entry.get("thumbnail") or (entry.get("thumbnails")[0]["url"] if entry.get("thumbnails") else ""),
+                        "duration": entry.get("duration"),
+                        "uploader": entry.get("uploader"),
+                    }
+                    entries.append(info)
+                except:
                     continue
-                
-                info = {
-                    "id": entry.get("id"),
-                    "url": entry.get("webpage_url") or entry.get("url"),
-                    "title": entry.get("title"),
-                    "thumbnail": entry.get("thumbnail") or (entry.get("thumbnails")[0]["url"] if entry.get("thumbnails") else ""),
-                    "duration": entry.get("duration"),
-                    "uploader": entry.get("uploader"),
-                }
-                entries.append(info)
-            except:
-                continue
+        finally:
+            if fetch_id:
+                active_processes.pop(fetch_id, None)
 
         if not entries:
             return jsonify({"error": "No results found"}), 400
@@ -189,9 +202,18 @@ def get_info():
             full_cmd = ["yt-dlp", "--no-playlist", "-j", entries[0]["url"]]
             if browser:
                 full_cmd += ["--cookies-from-browser", browser]
-            result = subprocess.run(full_cmd, capture_output=True, text=True, timeout=60)
-            if result.returncode == 0:
-                full_info = json.loads(result.stdout)
+            
+            # Sub-fetch for detailed info
+            sub_process = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if fetch_id:
+                active_processes[fetch_id] = sub_process
+            
+            try:
+                stdout, stderr = sub_process.communicate(timeout=60)
+                if sub_process.returncode != 0:
+                    return jsonify({"error": stderr.strip().split("\n")[-1] or "Detailed fetch failed or cancelled"}), 400
+                
+                full_info = json.loads(stdout)
                 
                 # Get best audio size to add to video size for accurate totals
                 audio_formats = [f for f in full_info.get("formats", []) if f.get("acodec") != "none" and f.get("vcodec") == "none"]
@@ -229,6 +251,9 @@ def get_info():
                     "formats": formats,
                     "url": full_info.get("webpage_url") or entries[0]["url"]
                 })
+            finally:
+                if fetch_id:
+                    active_processes.pop(fetch_id, None)
 
         return jsonify({
             "is_list": True,
@@ -285,6 +310,30 @@ def download_file(job_id):
     if not job or job["status"] != "done":
         return jsonify({"error": "File not ready"}), 404
     return send_file(job["file"], as_attachment=True, download_name=job["filename"])
+
+
+@app.route("/api/cancel/<job_id>", methods=["POST"])
+def cancel_download(job_id):
+    process = active_processes.get(job_id)
+    job = jobs.get(job_id)
+    
+    if process:
+        process.kill()
+        active_processes.pop(job_id, None)
+    
+    if job:
+        job["status"] = "error"
+        job["error"] = "Cancelled by user"
+        
+        # Cleanup partial files
+        files = glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*"))
+        for f in files:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+                
+    return jsonify({"success": True})
 
 
 if __name__ == "__main__":

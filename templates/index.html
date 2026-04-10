@@ -1274,9 +1274,11 @@
       const btn = document.getElementById('goBtn');
       const container = document.getElementById('cards');
       const pills = document.querySelectorAll('.pill');
+      const resetBtn = document.getElementById('resetSessionBtn');
 
       btn.disabled = true;
       pills.forEach(p => p.disabled = true);
+      resetBtn.disabled = true;
       btn.textContent = 'Loading...';
 
       container.innerHTML = '';
@@ -1353,6 +1355,7 @@
       } finally {
         btn.disabled = false;
         pills.forEach(p => p.disabled = false);
+        resetBtn.disabled = false;
         btn.textContent = 'Fetch';
       }
     }
@@ -1608,13 +1611,19 @@
     function resetSession() {
       document.getElementById('urls').value = '';
       localStorage.removeItem('reclip-urls');
+      stopBatch = true; // cancel any in-flight batch
       cardData = [];
       document.getElementById('cards').innerHTML = '';
       currentFormat = 'video';
       document.querySelectorAll('.pill').forEach(b => b.classList.remove('active'));
-      document.querySelector('.pill[data-format="video"]').classList.add('active'); 
+      document.querySelector('.pill[data-format="video"]').classList.add('active');
+      // Clear all floating UI elements
+      updateTotalProgress(0, 0);
+      document.getElementById('batch-bar').style.display = 'none';
       updateBatchControls();
       updateResetButton();
+      // Reset stopBatch so future operations work
+      stopBatch = false;
     }
     
     function updateResetButton() {

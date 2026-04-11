@@ -328,6 +328,39 @@
     .batch-btn:hover { border-color: var(--accent); color: var(--accent); }
     .batch-btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
     .batch-btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    
+    .batch-quality-wrapper {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .batch-quality-wrapper label {
+      font-size: 0.6rem;
+      text-transform: uppercase;
+      color: var(--muted);
+      letter-spacing: 0.05em;
+      white-space: nowrap;
+    }
+    .batch-quality-select {
+      background: var(--card);
+      border: 1.5px solid var(--card-border);
+      color: var(--fg);
+      padding: 5px 24px 5px 12px;
+      border-radius: 8px;
+      font-family: 'DM Mono', monospace;
+      font-size: 0.65rem;
+      cursor: pointer;
+      outline: none;
+      transition: all 0.2s;
+      appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%239c9889' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 8px center;
+    }
+    .batch-quality-select:hover:not(:disabled) { border-color: var(--muted); }
+    .batch-quality-select:focus { border-color: var(--accent); }
+    .batch-quality-select:disabled { opacity: 0.5; cursor: not-allowed; }
+
     .batch-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
     /* Features Section */
@@ -935,11 +968,21 @@
     <button id="resetSessionBtn" class="reset-btn" onclick="resetSession()">
       <i data-lucide="rotate-ccw" style="width:14px;height:14px"></i> Reset Session
     </button>
+    
+    <button id="openFolderBtn" class="reset-btn visible" onclick="openDownloadsFolder()" style="margin-left: 8px; border-color: var(--card-border);">
+      <i data-lucide="folder-open" style="width:14px;height:14px"></i> Downloads
+    </button>
 
     <div id="cards" class="cards"></div>
 
     <div id="batch-bar" class="dl-all-bar" style="display:none">
       <div id="batch-info" class="batch-count">0 of 0 selected</div>
+      <div class="batch-quality-wrapper" id="batchQualityWrapper" style="display:none">
+        <label>Quality</label>
+        <select id="batchQuality" class="batch-quality-select" onchange="applyGlobalQuality(this.value)">
+          <option value="best">Best Available</option>
+        </select>
+      </div>
       <div class="batch-actions">
         <button class="batch-btn" onclick="selectAll(true)">All</button>
         <button class="batch-btn" onclick="selectAll(false)">None</button>
@@ -1305,6 +1348,7 @@
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ 
                 url: urlOrQuery, 
+                format: currentFormat,
                 browser: getSelectedBrowser(),
                 fetch_id: fetchId
               }),
@@ -1374,12 +1418,14 @@
       goBtn.disabled = busy;
       pills.forEach(p => p.disabled = busy);
       document.getElementById('resetSessionBtn').disabled = busy;
+      document.getElementById('batchQuality').disabled = busy;
       
       updateBatchBar();
       
       // Explicitly lock/unlock DOM elements without replacing innerHTML
       document.querySelectorAll('.card').forEach(card => {
-        card.querySelectorAll('.card-select input, .card-dl-btn, .edit-meta-btn, .metadata-input, .q-chip').forEach(el => {
+        // We exclude .done buttons so the user can open folders while batch continues
+        card.querySelectorAll('.card-select input, .card-dl-btn:not(.done), .edit-meta-btn, .metadata-input, .q-chip').forEach(el => {
           el.disabled = busy;
         });
       });
@@ -1412,6 +1458,16 @@
         btn.disabled = canDownload === 0 || busy;
       }
       
+      const qWrapper = document.getElementById('batchQualityWrapper');
+      const qSelect = document.getElementById('batchQuality');
+      if (!hasSelection && cardData.some(c => c.status === 'ready' || c.status === 'error')) {
+        updateGlobalQualityOptions();
+        qWrapper.style.display = 'flex';
+        qSelect.disabled = busy;
+      } else {
+        qWrapper.style.display = 'none';
+      }
+      
       // Also handle Select All/None buttons
       bar.querySelectorAll('.batch-btn:not(.primary)').forEach(b => b.disabled = busy);
       
@@ -1430,6 +1486,83 @@
     function selectAll(val) {
       cardData.forEach(c => c.selected = val);
       renderAllCards();
+    }
+
+    function updateGlobalQualityOptions() {
+      const qSelect = document.getElementById('batchQuality');
+      const currentVal = qSelect.value;
+      
+      // Get unique heights/bitrates from all SELECTED cards that are READY
+      const values = new Set();
+      cardData.forEach(c => {
+        if (c.selected && c.status === 'ready' && c.formats) {
+          c.formats.forEach(f => {
+            const val = currentFormat === 'audio' ? f.bitrate : f.height;
+            if (val) values.add(val);
+          });
+        }
+      });
+
+      // Sort descending
+      const sorted = Array.from(values).sort((a,b) => b-a);
+      
+      // Rebuild options
+      qSelect.innerHTML = '<option value="best">Best Available</option>';
+      sorted.forEach(v => {
+        const option = document.createElement('option');
+        option.value = v.toString();
+        if (currentFormat === 'audio') {
+           option.textContent = `${v}kbps`;
+        } else {
+           option.textContent = v >= 720 ? `${v}p (HD)` : `${v}p`;
+           if (v >= 2160) option.textContent = `4K (${v}p)`;
+           else if (v >= 1440) option.textContent = `2K (${v}p)`;
+        }
+        qSelect.appendChild(option);
+      });
+
+      // Restore value if it still exists
+      if (Array.from(qSelect.options).some(o => o.value === currentVal)) {
+        qSelect.value = currentVal;
+      } else {
+        qSelect.value = 'best';
+      }
+    }
+
+    function applyGlobalQuality(val) {
+      if (val === 'best') {
+        cardData.forEach((c, idx) => {
+          if (c.selected && c.status === 'ready' && c.formats && c.formats.length) {
+            c.selectedFormatId = c.formats[0].id;
+            renderCard(idx);
+          }
+        });
+        return;
+      }
+
+      const targetVal = parseInt(val);
+      cardData.forEach((c, idx) => {
+        if (c.selected && c.status === 'ready' && c.formats && c.formats.length) {
+          // Find the format with height/bitrate <= targetVal
+          let bestMatch = null;
+          
+          for (const f of c.formats) {
+            const currentVal = (currentFormat === 'audio' ? f.bitrate : f.height);
+            if (currentVal <= targetVal) {
+              bestMatch = f;
+              break; 
+            }
+          }
+          
+          if (!bestMatch) {
+             bestMatch = c.formats[c.formats.length - 1];
+          }
+
+          c.selectedFormatId = bestMatch.id;
+          renderCard(idx);
+        }
+      });
+      updateBatchControls();
     }
 
     function onBatchAction() {
@@ -1468,6 +1601,7 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ 
               url: cardData[idx].url, 
+              format: currentFormat,
               browser: getSelectedBrowser(),
               fetch_id: fetchId
             }),
@@ -1709,7 +1843,7 @@
       }
 
       let qualityChips = '';
-      if (!isAudio && c.formats && c.formats.length > 1) {
+      if (c.formats && c.formats.length > 1) {
         qualityChips = c.formats.map(f =>
           `<button class="q-chip${f.id === c.selectedFormatId ? ' active' : ''}" onclick="pickFormat(${idx}, '${f.id}')" ${busy ? 'disabled' : ''}>
             ${f.label} ${f.size ? `<span style="font-size:0.55rem;opacity:0.6;margin-left:2px">(${f.size})</span>` : ''}
@@ -1761,8 +1895,8 @@
           </div>
         `;
       } else if (c.status === 'done') {
-        actionHtml = `<button class="card-dl-btn done" onclick="saveCard(${idx})" ${busy ? 'disabled' : ''}>Save</button>
-          <span class="card-status done">${esc(c.filename || '')}</span>`;
+        actionHtml = `<button class="card-dl-btn done" onclick="openDownloadsFolder()">Open Folder</button>
+          <span class="card-status done">Saved as: ${esc(c.filename || '')}</span>`;
       } else if (c.status === 'error') {
         actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})" ${busy ? 'disabled' : ''}>Retry</button>
           <span class="card-status error">${esc(friendlyError(c.error || 'Download failed'))}</span>`;
@@ -1838,8 +1972,8 @@
                 c.status = 'done';
                 c.filename = data.filename;
                 renderCard(idx);
-                saveCard(idx);
-                notify('Download Ready', `Finished: ${c.title || c.filename}`);
+                // Removed automatic saveCard(idx) to prefer local auto-save
+                notify('Download Complete', `Saved to Downloads/ReClip: ${c.title || c.filename}`);
                 addToHistory(c);
                 updateBatchControls();
                 resolve();
@@ -1875,6 +2009,14 @@
       }
     }
 
+
+    async function openDownloadsFolder() {
+      try {
+        await fetch('/api/open-folder', { method: 'POST' });
+      } catch (err) {
+        console.error('Failed to open folder:', err);
+      }
+    }
 
     function saveCard(idx) {
       const c = cardData[idx];

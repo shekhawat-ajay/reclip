@@ -7,12 +7,17 @@ import glob
 import json
 import subprocess
 import threading
+import shutil
 from flask import Flask, request, jsonify, send_file, render_template
 from waitress import serve
 
 app = Flask(__name__)
 DOWNLOAD_DIR = os.path.join(os.path.dirname(__file__), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+# System Downloads / ReClip directory
+USER_DOWNLOADS = os.path.join(os.path.expanduser("~"), "Downloads", "ReClip")
+os.makedirs(USER_DOWNLOADS, exist_ok=True)
 
 JOB_TTL = 3600  # 1 hour
 MAX_JOBS = 50
@@ -77,6 +82,9 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
 
     if format_choice == "audio":
         cmd += ["-x", "--audio-format", "mp3"]
+        if format_id:
+            # Use format_id as bitrate (e.g. 320 for 320k)
+            cmd += ["--audio-quality", f"{format_id}K"]
     elif format_id:
         cmd += ["-f", f"{format_id}+bestaudio/best", "--merge-output-format", "mp4"]
     else:
@@ -132,13 +140,40 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
 
         job["status"] = "done"
         job["percent"] = 100
-        job["file"] = chosen
+        
+        # Determine final filename
         ext = os.path.splitext(chosen)[1]
         title = job.get("title", "").strip()
-        # Sanitize title for filename
-        if title:
-            safe_title = "".join(c for c in title if c not in r'\/:*?"<>|').strip()[:20].strip()
-            job["filename"] = f"{safe_title}{ext}" if safe_title else os.path.basename(chosen)
+        if not title:
+            title = "download"
+        # Sanitize filename
+        safe_title = "".join(c for c in title if c.isalnum() or c in (' ', '-', '_')).strip()
+        final_filename = f"{safe_title}{ext}"
+        final_path = os.path.join(USER_DOWNLOADS, final_filename)
+        
+        # Handle duplicates in USER_DOWNLOADS
+        counter = 1
+        base_name = safe_title
+        while os.path.exists(final_path):
+            final_filename = f"{base_name} ({counter}){ext}"
+            final_path = os.path.join(USER_DOWNLOADS, final_filename)
+            counter += 1
+
+        try:
+            shutil.move(chosen, final_path)
+            job["file"] = final_path
+            job["filename"] = final_filename
+        except Exception as e:
+            # If move fails (e.g. cross-device), try copy + delete
+            try:
+                shutil.copy2(chosen, final_path)
+                os.remove(chosen)
+                job["file"] = final_path
+                job["filename"] = final_filename
+            except:
+                job["status"] = "error"
+                job["error"] = f"Failed to save file to Downloads: {str(e)}"
+                return
         else:
             job["filename"] = os.path.basename(chosen)
     except subprocess.TimeoutExpired:
@@ -173,6 +208,7 @@ def get_info():
     data = request.json
     url = data.get("url", "").strip()
     browser = data.get("browser")
+    format_type = data.get("format", "video")
     if not url:
         return jsonify({"error": "No URL provided"}), 400
 
@@ -264,17 +300,30 @@ def get_info():
                             best_by_height[height] = f
 
                 formats = []
-                for height, f in best_by_height.items():
-                    f_size = (f.get("filesize") or f.get("filesize_approx") or 0)
-                    total_size = f_size + audio_size
-                    size_label = format_size(total_size) if total_size > 0 else "size unknown"
-                    formats.append({
-                        "id": f["format_id"], 
-                        "label": f"{height}p", 
-                        "height": height,
-                        "size": size_label
-                    })
-                formats.sort(key=lambda x: x["height"], reverse=True)
+                if format_type == "audio":
+                    # Generate standard bitrates for audio
+                    duration = full_info.get("duration") or 0
+                    for br in [320, 256, 192, 128]:
+                        # Size = (Bitrate kbps * 1000 * duration) / 8
+                        size_bytes = (br * 1000 * duration) / 8
+                        formats.append({
+                            "id": str(br),
+                            "label": f"{br}kbps",
+                            "bitrate": br,
+                            "size": format_size(size_bytes) if duration > 0 else "size unknown"
+                        })
+                else:
+                    for height, f in best_by_height.items():
+                        f_size = (f.get("filesize") or f.get("filesize_approx") or 0)
+                        total_size = f_size + audio_size
+                        size_label = format_size(total_size) if total_size > 0 else "size unknown"
+                        formats.append({
+                            "id": f["format_id"], 
+                            "label": f"{height}p", 
+                            "height": height,
+                            "size": size_label
+                        })
+                    formats.sort(key=lambda x: x.get("height", 0), reverse=True)
                 
                 return jsonify({
                     "is_list": False,
@@ -369,6 +418,20 @@ def cancel_download(job_id):
                 pass
                 
     return jsonify({"success": True})
+
+
+@app.route("/api/open-folder", methods=["POST"])
+def open_folder():
+    try:
+        if sys.platform == 'win32':
+            os.startfile(USER_DOWNLOADS)
+        elif sys.platform == 'darwin':
+            subprocess.run(['open', USER_DOWNLOADS])
+        else:
+            subprocess.run(['xdg-open', USER_DOWNLOADS])
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 if __name__ == "__main__":

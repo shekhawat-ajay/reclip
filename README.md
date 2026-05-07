@@ -5,8 +5,6 @@ A self-hosted, open-source video and audio downloader with a clean web UI. Paste
 ![Python](https://img.shields.io/badge/python-3.8+-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-https://github.com/user-attachments/assets/419d3e50-c933-444b-8cab-a9724986ba05
-
 ![ReClip MP3 Mode](assets/preview-mp3.png)
 
 ## Features
@@ -32,7 +30,7 @@ https://github.com/user-attachments/assets/419d3e50-c933-444b-8cab-a9724986ba05
 ### Windows
 
 ```bash
-git clone https://github.com/averygan/reclip.git
+git clone https://github.com/shekhawat-ajay/reclip.git
 cd reclip
 reclip.bat
 ```
@@ -41,7 +39,7 @@ reclip.bat
 
 ```bash
 brew install yt-dlp ffmpeg    # or apt install ffmpeg && pip install yt-dlp
-git clone https://github.com/averygan/reclip.git
+git clone https://github.com/shekhawat-ajay/reclip.git
 cd reclip
 ./reclip.sh
 ```

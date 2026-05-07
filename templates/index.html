@@ -230,6 +230,18 @@
     .setting-group { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
     .setting-group:last-child { margin-bottom: 0; }
     .setting-group label { font-size: 0.72rem; color: var(--fg); cursor: pointer; }
+    .setting-hint {
+      font-size: 0.62rem;
+      color: var(--muted);
+      line-height: 1.5;
+      margin: 4px 0 8px 25px;
+    }
+    .setting-note {
+      font-size: 0.6rem;
+      color: var(--accent);
+      opacity: 0.8;
+      margin-top: 4px;
+    }
     .setting-group input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
     .setting-group select {
       flex: 1;
@@ -941,7 +953,13 @@
     <div id="advanced" class="advanced-settings">
       <div class="setting-group">
         <input type="checkbox" id="useCookies" onchange="saveAdvanced()">
-        <label for="useCookies">Use Browser Cookies (Bypass bot detection)</label>
+        <label for="useCookies">Use Browser Cookies</label>
+      </div>
+      <div class="setting-hint">
+        Lets ReClip borrow your browser's login session to bypass YouTube's
+        "confirm you're not a bot" blocks. Enable this if downloads are failing
+        with access errors.
+        <div class="setting-note">⚠ Requires the selected browser to be installed on this machine.</div>
       </div>
       <div class="setting-group" id="browserGroup" style="display:none">
         <label>Browser:</label>
@@ -1007,7 +1025,7 @@
         <div class="feature-card">
           <div class="feature-icon"><i data-lucide="download-cloud"></i></div>
           <h4>MP3 & MP4</h4>
-          <p>High-quality audio extraction and video downloads up to 1080p.</p>
+          <p>High-quality audio extraction and video downloads up to 4K.</p>
         </div>
         <div class="feature-card">
           <div class="feature-icon"><i data-lucide="search"></i></div>
@@ -2018,14 +2036,7 @@
       }
     }
 
-    function saveCard(idx) {
-      const c = cardData[idx];
-      if (!c.jobId) return;
-      const a = document.createElement('a');
-      a.href = `/api/file/${c.jobId}`;
-      a.download = c.filename || '';
-      a.click();
-    }
+
   </script>
 </body>
 </html>

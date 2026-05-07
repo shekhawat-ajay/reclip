@@ -19,8 +19,12 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 USER_DOWNLOADS = os.path.join(os.path.expanduser("~"), "Downloads", "ReClip")
 os.makedirs(USER_DOWNLOADS, exist_ok=True)
 
-JOB_TTL = 3600  # 1 hour
-MAX_JOBS = 50
+JOB_TTL = 3600           # 1 hour — how long to keep completed jobs
+MAX_JOBS = 50            # maximum concurrent job records
+FETCH_TIMEOUT = 60       # seconds to wait for yt-dlp info fetch
+DOWNLOAD_TIMEOUT = 300   # seconds to wait for yt-dlp download
+
+_lock = threading.Lock()
 jobs = {}
 active_processes = {}
 
@@ -28,34 +32,35 @@ active_processes = {}
 def cleanup_jobs():
     """Remove completed/errored jobs older than JOB_TTL and their files."""
     now = time.time()
-    expired = [jid for jid, j in jobs.items()
-               if j.get("status") in ("done", "error")
-               and now - j.get("created", now) > JOB_TTL]
-    for jid in expired:
-        # Clean up server-side files
-        for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{jid}.*")):
-            try:
-                os.remove(f)
-            except OSError:
-                pass
-        jobs.pop(jid, None)
-    # Hard cap: if still too many, drop oldest completed
-    if len(jobs) > MAX_JOBS:
-        completed = sorted(
-            [(jid, j) for jid, j in jobs.items() if j.get("status") in ("done", "error")],
-            key=lambda x: x[1].get("created", 0)
-        )
-        for jid, _ in completed[:len(jobs) - MAX_JOBS]:
+    with _lock:
+        expired = [jid for jid, j in jobs.items()
+                   if j.get("status") in ("done", "error")
+                   and now - j.get("created", now) > JOB_TTL]
+        for jid in expired:
             for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{jid}.*")):
                 try:
                     os.remove(f)
                 except OSError:
                     pass
             jobs.pop(jid, None)
+        # Hard cap: if still too many, drop oldest completed
+        if len(jobs) > MAX_JOBS:
+            completed = sorted(
+                [(jid, j) for jid, j in jobs.items() if j.get("status") in ("done", "error")],
+                key=lambda x: x[1].get("created", 0)
+            )
+            for jid, _ in completed[:len(jobs) - MAX_JOBS]:
+                for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{jid}.*")):
+                    try:
+                        os.remove(f)
+                    except OSError:
+                        pass
+                jobs.pop(jid, None)
 
 
 def run_download(job_id, url, format_choice, format_id, metadata=None, browser=None):
-    job = jobs[job_id]
+    with _lock:
+        job = jobs[job_id]
     out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
     # [download]  10.0% of 100.00MiB at 10.00MiB/s ETA 00:09
     progress_re = re.compile(r'\[download\]\s+([\d\.]+)%\s+of\s+(?:~\s*)?([\d\.]+\w+)\s+at\s+([\d\.]+\w+/s)\s+ETA\s+([\d:]+)')
@@ -97,7 +102,8 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
         if sys.platform == 'win32':
             popen_kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
         process = subprocess.Popen(cmd, **popen_kwargs)
-        active_processes[job_id] = process
+        with _lock:
+            active_processes[job_id] = process
         
         for line in process.stdout:
             match = progress_re.search(line)
@@ -109,8 +115,9 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
             elif "100%" in line:
                 job["percent"] = 100
 
-        process.wait(timeout=300)
-        active_processes.pop(job_id, None)
+        process.wait(timeout=DOWNLOAD_TIMEOUT)
+        with _lock:
+            active_processes.pop(job_id, None)
         
         if process.returncode != 0:
             if job["status"] == "downloading": # Don't overwrite cancelled status
@@ -170,28 +177,28 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
                 os.remove(chosen)
                 job["file"] = final_path
                 job["filename"] = final_filename
-            except:
+            except Exception:
                 job["status"] = "error"
                 job["error"] = f"Failed to save file to Downloads: {str(e)}"
                 return
-        else:
-            job["filename"] = os.path.basename(chosen)
     except subprocess.TimeoutExpired:
         if 'process' in locals():
             process.kill()
-        active_processes.pop(job_id, None)
+        with _lock:
+            active_processes.pop(job_id, None)
         job["status"] = "error"
-        job["error"] = "Download timed out (5 min limit)"
+        job["error"] = f"Download timed out ({DOWNLOAD_TIMEOUT // 60} min limit)"
     except Exception as e:
         if 'process' in locals():
             process.kill()
-        active_processes.pop(job_id, None)
+        with _lock:
+            active_processes.pop(job_id, None)
         job["status"] = "error"
         job["error"] = str(e)
 
 
 def format_size(b):
-    if not b: return ""
+    if b is None: return ""
     for unit in ['', 'K', 'M', 'G']:
         if b < 1024: return f"{b:.1f}{unit}B"
         b /= 1024
@@ -229,11 +236,12 @@ def get_info():
     try:
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if fetch_id:
-            active_processes[fetch_id] = process
+            with _lock:
+                active_processes[fetch_id] = process
         
         try:
             entries = []
-            stdout, stderr = process.communicate(timeout=60)
+            stdout, stderr = process.communicate(timeout=FETCH_TIMEOUT)
             
             if process.returncode != 0:
                 return jsonify({"error": stderr.strip().split("\n")[-1] or "Failed to fetch info"}), 400
@@ -261,7 +269,8 @@ def get_info():
                     continue
         finally:
             if fetch_id:
-                active_processes.pop(fetch_id, None)
+                with _lock:
+                    active_processes.pop(fetch_id, None)
 
         if not entries:
             return jsonify({"error": "No results found"}), 400
@@ -276,10 +285,11 @@ def get_info():
             # Sub-fetch for detailed info
             sub_process = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if fetch_id:
-                active_processes[fetch_id] = sub_process
+                with _lock:
+                    active_processes[fetch_id] = sub_process
             
             try:
-                stdout, stderr = sub_process.communicate(timeout=60)
+                stdout, stderr = sub_process.communicate(timeout=FETCH_TIMEOUT)
                 if sub_process.returncode != 0:
                     return jsonify({"error": stderr.strip().split("\n")[-1] or "Detailed fetch failed or cancelled"}), 400
                 
@@ -336,7 +346,8 @@ def get_info():
                 })
             finally:
                 if fetch_id:
-                    active_processes.pop(fetch_id, None)
+                    with _lock:
+                        active_processes.pop(fetch_id, None)
 
         return jsonify({
             "is_list": True,
@@ -363,7 +374,8 @@ def start_download():
 
     cleanup_jobs()
     job_id = uuid.uuid4().hex[:10]
-    jobs[job_id] = {"status": "downloading", "url": url, "title": title, "created": time.time()}
+    with _lock:
+        jobs[job_id] = {"status": "downloading", "url": url, "title": title, "created": time.time()}
 
     thread = threading.Thread(target=run_download, args=(job_id, url, format_choice, format_id, metadata, browser))
     thread.daemon = True
@@ -374,7 +386,8 @@ def start_download():
 
 @app.route("/api/status/<job_id>")
 def check_status(job_id):
-    job = jobs.get(job_id)
+    with _lock:
+        job = jobs.get(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
     return jsonify({
@@ -390,7 +403,8 @@ def check_status(job_id):
 
 @app.route("/api/file/<job_id>")
 def download_file(job_id):
-    job = jobs.get(job_id)
+    with _lock:
+        job = jobs.get(job_id)
     if not job or job["status"] != "done":
         return jsonify({"error": "File not ready"}), 404
     return send_file(job["file"], as_attachment=True, download_name=job["filename"])
@@ -398,12 +412,14 @@ def download_file(job_id):
 
 @app.route("/api/cancel/<job_id>", methods=["POST"])
 def cancel_download(job_id):
-    process = active_processes.get(job_id)
-    job = jobs.get(job_id)
+    with _lock:
+        process = active_processes.get(job_id)
+        job = jobs.get(job_id)
     
     if process:
         process.kill()
-        active_processes.pop(job_id, None)
+        with _lock:
+            active_processes.pop(job_id, None)
     
     if job:
         job["status"] = "error"

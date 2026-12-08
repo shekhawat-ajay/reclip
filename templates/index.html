@@ -171,6 +171,7 @@
     }
     body.dark .metadata-box { background: rgba(255,255,255,0.03); }
     .metadata-box.visible { display: grid; }
+    .metadata-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     .metadata-field { display: flex; flex-direction: column; gap: 3px; }
     .metadata-field label { font-size: 0.6rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
     .metadata-input {
@@ -253,6 +254,59 @@
       font-size: 0.7rem;
       outline: none;
     }
+    .setting-divider {
+      border-top: 1px solid var(--card-border);
+      margin: 10px 0;
+    }
+    .setting-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+      flex-wrap: wrap;
+    }
+    .setting-row label { font-size: 0.72rem; color: var(--fg); white-space: nowrap; }
+    .setting-path-input {
+      flex: 1;
+      min-width: 180px;
+      background: var(--card);
+      border: 1.5px solid var(--card-border);
+      color: var(--fg);
+      padding: 5px 8px;
+      border-radius: 6px;
+      font-family: 'DM Mono', monospace;
+      font-size: 0.68rem;
+      outline: none;
+    }
+    .setting-path-input:focus { border-color: var(--accent); }
+    .setting-btn {
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1.5px solid var(--card-border);
+      background: var(--card);
+      color: var(--fg);
+      font-family: 'DM Mono', monospace;
+      font-size: 0.65rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .setting-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+    .setting-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .setting-status { font-size: 0.62rem; color: var(--muted); }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 0.6rem;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      color: var(--muted);
+    }
+    .status-badge.ok { color: var(--success); border-color: rgba(45, 138, 78, 0.35); }
+    .status-badge.warn { color: var(--error); border-color: rgba(196, 61, 61, 0.35); }
 
     .controls {
       display: flex;
@@ -973,6 +1027,68 @@
           <option value="vivaldi">Vivaldi</option>
         </select>
       </div>
+
+      <div class="setting-divider"></div>
+
+      <div class="setting-group">
+        <input type="checkbox" id="embedSubs" onchange="saveAdvanced()">
+        <label for="embedSubs">Embed Subtitles (MP4)</label>
+      </div>
+      <div class="setting-hint">
+        Embeds English subtitles (including auto-generated captions) when available.
+      </div>
+
+      <div class="setting-group">
+        <input type="checkbox" id="embedThumb" onchange="saveAdvanced()">
+        <label for="embedThumb">Embed Thumbnail (Cover Art)</label>
+      </div>
+      <div class="setting-hint">
+        Embeds the video thumbnail into downloaded MP3 and MP4 files.
+      </div>
+
+      <div class="setting-group">
+        <input type="checkbox" id="sponsorBlock" onchange="saveAdvanced()">
+        <label for="sponsorBlock">Remove Sponsor Segments (SponsorBlock)</label>
+      </div>
+      <div class="setting-hint">
+        Automatically cuts sponsor and self-promo segments from supported videos.
+      </div>
+
+      <div class="setting-group">
+        <input type="checkbox" id="watchClipboard" onchange="saveAdvanced()">
+        <label for="watchClipboard">Watch Clipboard for URLs</label>
+      </div>
+      <div class="setting-hint">
+        Automatically adds copied video links when you return to the ReClip window.
+      </div>
+
+      <div class="setting-group">
+        <label for="parallelDownloads">Parallel Downloads:</label>
+        <select id="parallelDownloads" onchange="saveAdvanced()" style="max-width:120px">
+          <option value="1">1 (Sequential)</option>
+          <option value="2">2 at once</option>
+          <option value="3">3 at once</option>
+        </select>
+      </div>
+
+      <div class="setting-divider"></div>
+
+      <div class="setting-row">
+        <label for="downloadDirInput">Save Folder:</label>
+        <input type="text" class="setting-path-input" id="downloadDirInput" placeholder="Downloads\ReClip" onkeydown="if(event.key==='Enter'){event.preventDefault();saveDownloadFolder(this.value);}" onblur="saveDownloadFolder(this.value)">
+        <button type="button" class="setting-btn" onclick="chooseDownloadFolder()">Browse</button>
+        <button type="button" class="setting-btn" onclick="resetDownloadFolder()">Reset</button>
+      </div>
+      <div class="setting-status" id="folderStatus" style="margin-bottom:8px"></div>
+
+      <div class="setting-row" style="margin-bottom:6px">
+        <label>Engine:</label>
+        <span class="status-badge ok" id="engineVersion">yt-dlp</span>
+        <span class="status-badge" id="ffmpegBadge">ffmpeg: checking...</span>
+        <button type="button" class="setting-btn" id="updateEngineBtn" onclick="updateEngine()">Update Engine</button>
+        <button type="button" class="setting-btn" id="installFfmpegBtn" onclick="installFfmpeg()" style="display:none">Install FFmpeg</button>
+      </div>
+      <div class="setting-status" id="engineStatus"></div>
     </div>
 
     <div class="controls">
@@ -1255,6 +1371,9 @@
       btn.textContent = sec.classList.contains('visible') ? 'Show Less' : 'Learn More';
     }
 
+    let activeDownloadDir = '';
+    let defaultDownloadDir = '';
+
     // Advanced Logic
     function toggleAdvanced() {
       document.getElementById('advanced').classList.toggle('visible');
@@ -1263,18 +1382,223 @@
     function saveAdvanced() {
       const enabled = document.getElementById('useCookies').checked;
       const browser = document.getElementById('cookieBrowser').value;
+      const embedSubs = document.getElementById('embedSubs').checked;
+      const embedThumb = document.getElementById('embedThumb').checked;
+      const sponsorBlock = document.getElementById('sponsorBlock').checked;
+      const watchClipboard = document.getElementById('watchClipboard').checked;
+      const parallel = document.getElementById('parallelDownloads').value;
       localStorage.setItem('reclip-cookies-enabled', enabled);
       localStorage.setItem('reclip-cookies-browser', browser);
+      localStorage.setItem('reclip-embed-subs', embedSubs);
+      localStorage.setItem('reclip-embed-thumb', embedThumb);
+      localStorage.setItem('reclip-sponsorblock', sponsorBlock);
+      localStorage.setItem('reclip-watch-clipboard', watchClipboard);
+      localStorage.setItem('reclip-parallel', parallel);
       document.getElementById('browserGroup').style.display = enabled ? 'flex' : 'none';
+      if (watchClipboard) checkClipboardForUrl();
     }
 
     function loadAdvanced() {
       const enabled = localStorage.getItem('reclip-cookies-enabled') === 'true';
       const browser = localStorage.getItem('reclip-cookies-browser') || 'chrome';
+      const embedSubs = localStorage.getItem('reclip-embed-subs') === 'true';
+      const embedThumb = localStorage.getItem('reclip-embed-thumb') === 'true';
+      const sponsorBlock = localStorage.getItem('reclip-sponsorblock') === 'true';
+      const watchClipboard = localStorage.getItem('reclip-watch-clipboard') === 'true';
+      const parallel = localStorage.getItem('reclip-parallel') || '2';
       document.getElementById('useCookies').checked = enabled;
       document.getElementById('cookieBrowser').value = browser;
+      document.getElementById('embedSubs').checked = embedSubs;
+      document.getElementById('embedThumb').checked = embedThumb;
+      document.getElementById('sponsorBlock').checked = sponsorBlock;
+      document.getElementById('watchClipboard').checked = watchClipboard;
+      document.getElementById('parallelDownloads').value = parallel;
       document.getElementById('browserGroup').style.display = enabled ? 'flex' : 'none';
+      loadBackendSettings();
     }
+
+    function renderEngineBadges(data) {
+      const modeTag = data.ytdlp_mode === 'unpacked' ? ' (fast)' : '';
+      document.getElementById('engineVersion').textContent = `yt-dlp ${data.ytdlp_version || ''}${modeTag}`.trim();
+      const ffBadge = document.getElementById('ffmpegBadge');
+      const ffBtn = document.getElementById('installFfmpegBtn');
+      if (data.ffmpeg_available) {
+        ffBadge.textContent = `ffmpeg: ${data.ffmpeg_version || 'ready'}`;
+        ffBadge.className = 'status-badge ok';
+        ffBtn.style.display = 'none';
+      } else {
+        ffBadge.textContent = 'ffmpeg: missing';
+        ffBadge.className = 'status-badge warn';
+        ffBtn.style.display = data.can_install_ffmpeg !== false ? 'inline-block' : 'none';
+      }
+    }
+
+    async function loadBackendSettings() {
+      try {
+        const res = await fetch('/api/settings');
+        const data = await res.json();
+        activeDownloadDir = data.download_dir || '';
+        defaultDownloadDir = data.default_download_dir || '';
+        document.getElementById('downloadDirInput').value = activeDownloadDir;
+        renderEngineBadges(data);
+      } catch (err) {
+        console.error('Failed to load settings:', err);
+      }
+    }
+
+    async function saveDownloadFolder(path) {
+      const trimmed = (path || '').trim();
+      if (trimmed === activeDownloadDir) return;
+      const statusEl = document.getElementById('folderStatus');
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ download_dir: trimmed }),
+        });
+        const data = await res.json();
+        if (data.error) {
+          statusEl.textContent = data.error;
+          statusEl.style.color = 'var(--error)';
+          document.getElementById('downloadDirInput').value = activeDownloadDir;
+          return;
+        }
+        activeDownloadDir = data.download_dir;
+        document.getElementById('downloadDirInput').value = activeDownloadDir;
+        statusEl.textContent = 'Save folder updated';
+        statusEl.style.color = 'var(--success)';
+      } catch (err) {
+        statusEl.textContent = err.message;
+        statusEl.style.color = 'var(--error)';
+      }
+    }
+
+    async function chooseDownloadFolder() {
+      const statusEl = document.getElementById('folderStatus');
+      statusEl.textContent = 'Opening folder picker...';
+      statusEl.style.color = 'var(--muted)';
+      try {
+        const res = await fetch('/api/choose-folder', { method: 'POST' });
+        const data = await res.json();
+        if (data.error) {
+          statusEl.textContent = data.error;
+          statusEl.style.color = 'var(--error)';
+          return;
+        }
+        if (data.selected) {
+          activeDownloadDir = data.download_dir;
+          document.getElementById('downloadDirInput').value = activeDownloadDir;
+          statusEl.textContent = 'Save folder updated';
+          statusEl.style.color = 'var(--success)';
+        } else {
+          statusEl.textContent = '';
+        }
+      } catch (err) {
+        statusEl.textContent = err.message;
+        statusEl.style.color = 'var(--error)';
+      }
+    }
+
+    async function resetDownloadFolder() {
+      const statusEl = document.getElementById('folderStatus');
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ download_dir: '' }),
+        });
+        const data = await res.json();
+        activeDownloadDir = data.download_dir || defaultDownloadDir;
+        document.getElementById('downloadDirInput').value = activeDownloadDir;
+        statusEl.textContent = 'Reset to default folder';
+        statusEl.style.color = 'var(--success)';
+      } catch (err) {
+        statusEl.textContent = err.message;
+        statusEl.style.color = 'var(--error)';
+      }
+    }
+
+    async function updateEngine() {
+      const btn = document.getElementById('updateEngineBtn');
+      const statusEl = document.getElementById('engineStatus');
+      btn.disabled = true;
+      btn.textContent = 'Updating...';
+      statusEl.textContent = 'Checking latest release...';
+      statusEl.style.color = 'var(--muted)';
+      try {
+        const res = await fetch('/api/update-engine', { method: 'POST' });
+        const data = await res.json();
+        if (data.error) {
+          statusEl.textContent = data.error;
+          statusEl.style.color = 'var(--error)';
+          return;
+        }
+        if (data.version) {
+          const modeTag = data.mode === 'unpacked' ? ' (fast)' : '';
+          document.getElementById('engineVersion').textContent = `yt-dlp ${data.version}${modeTag}`;
+        }
+        statusEl.textContent = data.message || 'Done';
+        statusEl.style.color = 'var(--success)';
+      } catch (err) {
+        statusEl.textContent = err.message;
+        statusEl.style.color = 'var(--error)';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Update Engine';
+      }
+    }
+
+    async function installFfmpeg() {
+      const btn = document.getElementById('installFfmpegBtn');
+      const statusEl = document.getElementById('engineStatus');
+      btn.disabled = true;
+      btn.textContent = 'Installing...';
+      statusEl.textContent = 'Downloading FFmpeg...';
+      statusEl.style.color = 'var(--muted)';
+      try {
+        const res = await fetch('/api/install-ffmpeg', { method: 'POST' });
+        const data = await res.json();
+        if (data.error) {
+          statusEl.textContent = data.error;
+          statusEl.style.color = 'var(--error)';
+          return;
+        }
+        statusEl.textContent = data.message || 'FFmpeg installed';
+        statusEl.style.color = 'var(--success)';
+        await loadBackendSettings();
+      } catch (err) {
+        statusEl.textContent = err.message;
+        statusEl.style.color = 'var(--error)';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Install FFmpeg';
+      }
+    }
+
+    let lastClipboardText = '';
+    async function checkClipboardForUrl() {
+      const watchEl = document.getElementById('watchClipboard');
+      if (!watchEl || !watchEl.checked || !document.hasFocus() || !navigator.clipboard) return;
+      try {
+        const text = (await navigator.clipboard.readText() || '').trim();
+        if (!text || text === lastClipboardText) return;
+        lastClipboardText = text;
+        const found = text.split(/[\s,]+/).map(u => u.trim()).filter(u => u.startsWith('http://') || u.startsWith('https://'));
+        if (!found.length) return;
+        const input = document.getElementById('urls');
+        const existing = input.value.trim();
+        const added = found.filter(u => !existing.includes(u));
+        if (added.length) {
+          input.value = existing ? `${existing}\n${added.join('\n')}` : added.join('\n');
+          localStorage.setItem('reclip-urls', input.value);
+          updateResetButton();
+        }
+      } catch {
+        // Ignore clipboard permission denials when browser prompts or window isn't focused
+      }
+    }
+    window.addEventListener('focus', checkClipboardForUrl);
+    setInterval(checkClipboardForUrl, 2500);
 
     function getSelectedBrowser() {
       const enabled = document.getElementById('useCookies').checked;
@@ -1663,16 +1987,26 @@
       btn.disabled = true;
       stopBatch = false;
 
-      let current = 0;
+      const concurrency = Math.max(1, Math.min(3, parseInt(document.getElementById('parallelDownloads').value, 10) || 2));
+      const queue = [...selected];
+      let completed = 0;
       updateTotalProgress(0, selected.length);
-      for (const idx of selected) {
-        if (stopBatch) break;
-        updateTotalProgress(current, selected.length);
-        btn.textContent = `Downloading ${current + 1} of ${selected.length}...`;
-        await dlCard(idx);
-        current++;
+      btn.textContent = `Downloading (0/${selected.length})...`;
+
+      async function worker() {
+        while (queue.length > 0 && !stopBatch) {
+          const idx = queue.shift();
+          if (idx === undefined) break;
+          await dlCard(idx);
+          completed++;
+          updateTotalProgress(completed, selected.length);
+          btn.textContent = `Downloading (${completed}/${selected.length})...`;
+        }
       }
-      
+
+      const workers = Array.from({ length: Math.min(concurrency, selected.length) }, () => worker());
+      await Promise.all(workers);
+
       updateTotalProgress(selected.length, selected.length);
       stopBatch = false;
       btn.disabled = false;
@@ -1725,9 +2059,12 @@
 
     function stopCurrentBatch() {
       stopBatch = true;
-      // Also trigger a cancel on any currently downloading or loading card
-      const activeIdx = cardData.findIndex(c => c.status === 'downloading' || c.status === 'loading');
-      if (activeIdx !== -1) cancelDownload(activeIdx);
+      // Trigger cancel on all currently downloading or loading cards
+      cardData.forEach((c, i) => {
+        if (c.status === 'downloading' || c.status === 'loading') {
+          cancelDownload(i);
+        }
+      });
     }
 
     async function cancelDownload(idx) {
@@ -1878,23 +2215,33 @@
       } else if (c.status === 'ready') {
         actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})" ${busy ? 'disabled' : ''}>Download</button>${qualityChips}
           <button class="edit-meta-btn" onclick="toggleMeta(${idx})" ${busy ? 'disabled' : ''}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 113 3L12 15l-4 1 1-4 9.5-9.5z"/></svg> Edit Info
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 113 3L12 15l-4 1 1-4 9.5-9.5z"/></svg> Edit / Trim
           </button>`;
         
         metaHtml = `
           <div id="meta-${idx}" class="metadata-box">
             <div class="metadata-field">
               <label>Title</label>
-              <input type="text" class="metadata-input" id="meta-title-${idx}" value="${esc(c.title)}" oninput="updateMeta(${idx}, 'title', this.value)" ${busy ? 'disabled' : ''}>
+              <input type="text" class="metadata-input" id="meta-title-${idx}" value="${esc((c.metadata && c.metadata.title) !== undefined ? c.metadata.title : c.title)}" oninput="updateMeta(${idx}, 'title', this.value)" ${busy ? 'disabled' : ''}>
+            </div>
+            <div class="metadata-row">
+              <div class="metadata-field">
+                <label>Start Time (Optional)</label>
+                <input type="text" class="metadata-input" id="trim-start-${idx}" placeholder="0:00" value="${esc(c.trimStart || '')}" oninput="updateTrim(${idx}, 'trimStart', this.value)" ${busy ? 'disabled' : ''}>
+              </div>
+              <div class="metadata-field">
+                <label>End Time (Optional)</label>
+                <input type="text" class="metadata-input" id="trim-end-${idx}" placeholder="${c.duration ? esc(fmtDur(c.duration)) : 'e.g. 1:30'}" value="${esc(c.trimEnd || '')}" oninput="updateTrim(${idx}, 'trimEnd', this.value)" ${busy ? 'disabled' : ''}>
+              </div>
             </div>
             ${isAudio ? `
             <div class="metadata-field">
               <label>Artist</label>
-              <input type="text" class="metadata-input" id="meta-artist-${idx}" value="${esc(c.uploader)}" oninput="updateMeta(${idx}, 'artist', this.value)" ${busy ? 'disabled' : ''}>
+              <input type="text" class="metadata-input" id="meta-artist-${idx}" value="${esc((c.metadata && c.metadata.artist) !== undefined ? c.metadata.artist : c.uploader)}" oninput="updateMeta(${idx}, 'artist', this.value)" ${busy ? 'disabled' : ''}>
             </div>
             <div class="metadata-field">
               <label>Album</label>
-              <input type="text" class="metadata-input" id="meta-album-${idx}" placeholder="Optional Album" oninput="updateMeta(${idx}, 'album', this.value)" ${busy ? 'disabled' : ''}>
+              <input type="text" class="metadata-input" id="meta-album-${idx}" placeholder="Optional Album" value="${esc((c.metadata && c.metadata.album) || '')}" oninput="updateMeta(${idx}, 'album', this.value)" ${busy ? 'disabled' : ''}>
             </div>
             ` : ''}
           </div>
@@ -1942,6 +2289,10 @@
       cardData[idx].metadata[field] = val;
     }
 
+    function updateTrim(idx, field, val) {
+      cardData[idx][field] = val;
+    }
+
 
 
     function pickFormat(idx, formatId) {
@@ -1966,7 +2317,12 @@
             format_id: c.selectedFormatId,
             title: (c.metadata && c.metadata.title) || c.title || '',
             metadata: c.metadata || null,
-            browser: getSelectedBrowser()
+            browser: getSelectedBrowser(),
+            trim_start: c.trimStart || '',
+            trim_end: c.trimEnd || '',
+            embed_subs: document.getElementById('embedSubs').checked,
+            embed_thumb: document.getElementById('embedThumb').checked,
+            sponsorblock: document.getElementById('sponsorBlock').checked
           }),
         });
         const data = await res.json();
@@ -1991,7 +2347,7 @@
                 c.filename = data.filename;
                 renderCard(idx);
                 // Removed automatic saveCard(idx) to prefer local auto-save
-                notify('Download Complete', `Saved to Downloads/ReClip: ${c.title || c.filename}`);
+                notify('Download Complete', `Saved to ${activeDownloadDir || 'Downloads/ReClip'}: ${c.title || c.filename}`);
                 addToHistory(c);
                 updateBatchControls();
                 resolve();
@@ -2035,8 +2391,6 @@
         console.error('Failed to open folder:', err);
       }
     }
-
-
   </script>
 </body>
 </html>

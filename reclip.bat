@@ -10,10 +10,6 @@ if %errorlevel% neq 0 (
     set "missing=%missing% python"
 )
 
-yt-dlp --version >nul 2>&1
-if %errorlevel% neq 0 (
-    set "missing=%missing% yt-dlp"
-)
 
 ffmpeg -version >nul 2>&1
 if %errorlevel% neq 0 (
@@ -26,15 +22,14 @@ if defined missing (
     exit /b 1
 )
 
-REM Set up venv and install Python deps
-if not exist "venv\" (
+REM Set up venv if it does not exist
+if not exist "venv\Scripts\python.exe" (
     echo Setting up virtual environment...
     python -m venv venv
-    call "venv\Scripts\activate.bat"
-    pip install -q flask yt-dlp waitress
-) else (
-    call "venv\Scripts\activate.bat"
 )
+
+echo Installing dependencies in virtual environment...
+"%~dp0venv\Scripts\python.exe" -m pip install -q -r requirements.txt
 
 if "%PORT%"=="" set PORT=8899
 
@@ -43,4 +38,5 @@ REM Multi-port support: set PORT=8899,8900 to run on multiple ports
 echo.
 echo   ReClip is running at http://localhost:%PORT%
 echo.
-python app.py
+"%~dp0venv\Scripts\python.exe" app.py
+

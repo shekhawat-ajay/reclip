@@ -8,27 +8,182 @@ import json
 import subprocess
 import threading
 import shutil
+import urllib.request
+import zipfile
+from urllib.parse import urlparse, parse_qs
 from flask import Flask, request, jsonify, send_file, render_template
 from waitress import serve
 
-app = Flask(__name__)
-DOWNLOAD_DIR = os.path.join(os.path.dirname(__file__), "downloads")
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-
-# System Downloads / ReClip directory
-USER_DOWNLOADS = os.path.join(os.path.expanduser("~"), "Downloads", "ReClip")
-os.makedirs(USER_DOWNLOADS, exist_ok=True)
-
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
 JOB_TTL = 3600           # 1 hour — how long to keep completed jobs
 MAX_JOBS = 50            # maximum concurrent job records
 FETCH_TIMEOUT = 60       # seconds to wait for yt-dlp info fetch
 DOWNLOAD_TIMEOUT = 300   # seconds to wait for yt-dlp download
+INFO_CACHE_TTL = 600     # 10 minutes — cache fetched video metadata
+INFO_CACHE_MAX = 100
+FFMPEG_RELEASE_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 
+# ---------------------------------------------------------------------------
+# App & Path Setup
+# ---------------------------------------------------------------------------
+app = Flask(__name__)
+DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+if sys.platform == "win32":
+    APP_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ReClip")
+else:
+    APP_DATA_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "reclip")
+
+CONFIG_PATH = os.path.join(APP_DATA_DIR, "config.json")
+DEFAULT_DOWNLOADS = os.path.join(os.path.expanduser("~"), "Downloads", "ReClip")
+USER_FFMPEG_PATH = os.path.join(APP_DATA_DIR, "bin", "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+
+# ---------------------------------------------------------------------------
+# Thread-safe state
+# ---------------------------------------------------------------------------
 _lock = threading.Lock()
+_update_lock = threading.Lock()
+_ytdlp_version_cache = None
+_ffmpeg_status_cache = None
+_info_cache = {}
 jobs = {}
 active_processes = {}
 
 
+# ---------------------------------------------------------------------------
+# Settings & Helpers
+# ---------------------------------------------------------------------------
+def get_silent_popen_kwargs(**extra):
+    """Build subprocess kwargs that hide the console window on Windows."""
+    kwargs = {**extra}
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
+def load_config():
+    """Load persisted user configuration from CONFIG_PATH."""
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_config(cfg):
+    """Persist user configuration atomically to CONFIG_PATH."""
+    os.makedirs(APP_DATA_DIR, exist_ok=True)
+    tmp_path = CONFIG_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp_path, CONFIG_PATH)
+
+
+def get_download_dir():
+    """Return the active user output directory, creating it if needed."""
+    cfg = load_config()
+    custom = (cfg.get("download_dir") or "").strip()
+    target = custom if custom else DEFAULT_DOWNLOADS
+    try:
+        os.makedirs(target, exist_ok=True)
+        return target
+    except OSError:
+        os.makedirs(DEFAULT_DOWNLOADS, exist_ok=True)
+        return DEFAULT_DOWNLOADS
+
+
+def set_download_dir(path):
+    """Validate, create, and persist a custom output folder (or reset when empty)."""
+    cleaned = (path or "").strip()
+    target = os.path.abspath(os.path.expanduser(cleaned)) if cleaned else DEFAULT_DOWNLOADS
+    os.makedirs(target, exist_ok=True)
+    if not os.path.isdir(target):
+        raise ValueError("Selected path is not a directory")
+    cfg = load_config()
+    if cleaned:
+        cfg["download_dir"] = target
+    else:
+        cfg.pop("download_dir", None)
+    save_config(cfg)
+    return target
+
+
+def get_ffmpeg_location():
+    """Return the directory containing ffmpeg, or None if not found."""
+    if os.path.isfile(USER_FFMPEG_PATH):
+        return os.path.dirname(USER_FFMPEG_PATH)
+    local_bin = os.path.join(os.path.dirname(sys.executable), "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+    if os.path.isfile(local_bin):
+        return os.path.dirname(local_bin)
+    found = shutil.which("ffmpeg")
+    if found:
+        return os.path.dirname(found)
+    return None
+
+
+def get_ffmpeg_status(force_refresh=False):
+    """Return availability and short version string for ffmpeg."""
+    global _ffmpeg_status_cache
+    if _ffmpeg_status_cache and not force_refresh:
+        return _ffmpeg_status_cache
+    ff_dir = get_ffmpeg_location()
+    if not ff_dir:
+        return {"available": False, "version": "missing", "path": ""}
+    ff_bin = os.path.join(ff_dir, "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+    if not os.path.isfile(ff_bin):
+        ff_bin = shutil.which("ffmpeg") or "ffmpeg"
+    version_str = "installed"
+    try:
+        kwargs = get_silent_popen_kwargs(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = subprocess.run([ff_bin, "-version"], timeout=5, **kwargs)
+        if res.returncode == 0 and res.stdout.strip():
+            first = res.stdout.strip().splitlines()[0]
+            parts = first.split()
+            if len(parts) >= 3 and parts[0].lower() == "ffmpeg" and parts[1].lower() == "version":
+                version_str = parts[2].split("-")[0]
+    except Exception:
+        pass
+    _ffmpeg_status_cache = {"available": True, "version": version_str, "path": ff_dir}
+    return _ffmpeg_status_cache
+
+
+def get_ytdlp_version(force_refresh=False):
+    """Return the active yt-dlp Python package version string."""
+    global _ytdlp_version_cache
+    if _ytdlp_version_cache and not force_refresh:
+        return _ytdlp_version_cache
+    try:
+        kwargs = get_silent_popen_kwargs(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], timeout=10, **kwargs)
+        if res.returncode == 0 and res.stdout.strip():
+            _ytdlp_version_cache = res.stdout.strip().splitlines()[0]
+            return _ytdlp_version_cache
+    except Exception:
+        pass
+    return "unknown"
+
+
+def format_size(b):
+    """Format bytes into a human-readable string."""
+    if b is None:
+        return ""
+    for unit in ["", "K", "M", "G"]:
+        if b < 1024:
+            return f"{b:.1f}{unit}B"
+        b /= 1024
+    return f"{b:.1f}TB"
+
+
+# ---------------------------------------------------------------------------
+# Job management
+# ---------------------------------------------------------------------------
 def cleanup_jobs():
     """Remove completed/errored jobs older than JOB_TTL and their files."""
     now = time.time()
@@ -47,7 +202,7 @@ def cleanup_jobs():
         if len(jobs) > MAX_JOBS:
             completed = sorted(
                 [(jid, j) for jid, j in jobs.items() if j.get("status") in ("done", "error")],
-                key=lambda x: x[1].get("created", 0)
+                key=lambda x: x[1].get("created", 0),
             )
             for jid, _ in completed[:len(jobs) - MAX_JOBS]:
                 for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{jid}.*")):
@@ -58,22 +213,73 @@ def cleanup_jobs():
                 jobs.pop(jid, None)
 
 
-def run_download(job_id, url, format_choice, format_id, metadata=None, browser=None):
+# ---------------------------------------------------------------------------
+# Download worker
+# ---------------------------------------------------------------------------
+_TIMESTAMP_RE = re.compile(r"^\d+(?::\d{1,2}){0,2}(?:\.\d+)?$")
+
+
+def _parse_timestamp_seconds(ts):
+    """Parse SS, MM:SS, or HH:MM:SS timestamp into seconds."""
+    if not _TIMESTAMP_RE.match(ts):
+        raise ValueError(f"Invalid timestamp '{ts}'. Use SS, MM:SS, or HH:MM:SS.")
+    parts = ts.split(":")
+    if len(parts) > 1 and any(float(p) >= 60 for p in parts[1:]):
+        raise ValueError(f"Minutes/seconds must be under 60 in '{ts}'.")
+    total = 0.0
+    for p in parts:
+        total = total * 60 + float(p)
+    return total
+
+
+def _build_trim_section(trim_start, trim_end):
+    """Validate optional start/end timestamps and return yt-dlp --download-sections spec."""
+    start = (trim_start or "").strip()
+    end = (trim_end or "").strip()
+    if not start and not end:
+        return None
+    start_sec = _parse_timestamp_seconds(start) if start else 0.0
+    if end:
+        end_sec = _parse_timestamp_seconds(end)
+        if end_sec <= start_sec:
+            raise ValueError("End time must be greater than start time.")
+    return f"*{start or '0'}-{end or 'inf'}"
+
+
+def run_download(job_id, url, format_choice, format_id, metadata=None, browser=None,
+                 trim_section=None, embed_subs=False, embed_thumb=False, sponsorblock=False):
     with _lock:
         job = jobs[job_id]
     out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
-    # [download]  10.0% of 100.00MiB at 10.00MiB/s ETA 00:09
-    progress_re = re.compile(r'\[download\]\s+([\d\.]+)%\s+of\s+(?:~\s*)?([\d\.]+\w+)\s+at\s+([\d\.]+\w+/s)\s+ETA\s+([\d:]+)')
+    progress_re = re.compile(
+        r'\[download\]\s+([\d\.]+)%\s+of\s+(?:~\s*)?([\d\.]+\w+)\s+at\s+([\d\.]+\w+/s)\s+ETA\s+([\d:]+)'
+    )
 
     job["percent"] = 0
     job["speed"] = "calculating..."
     job["eta"] = "calculating..."
     job["total_size"] = "calculating..."
 
-    cmd = ["yt-dlp", "--newline", "--no-playlist", "-o", out_template]
+    cmd = [sys.executable, "-m", "yt_dlp", "--newline", "--no-playlist", "-o", out_template]
+
+    ffmpeg_dir = get_ffmpeg_location()
+    if ffmpeg_dir:
+        cmd += ["--ffmpeg-location", ffmpeg_dir]
 
     if browser:
         cmd += ["--cookies-from-browser", browser]
+
+    if trim_section:
+        cmd += ["--download-sections", trim_section, "--force-keyframes-at-cuts"]
+
+    if embed_thumb:
+        cmd += ["--embed-thumbnail"]
+
+    if embed_subs and format_choice != "audio":
+        cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", "en", "--embed-subs"]
+
+    if sponsorblock:
+        cmd += ["--sponsorblock-remove", "sponsor,selfpromo"]
 
     if metadata:
         if metadata.get("title"):
@@ -82,13 +288,11 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
             cmd += ["--replace-in-metadata", "artist", ".*", metadata["artist"]]
         if metadata.get("album"):
             cmd += ["--replace-in-metadata", "album", ".*", metadata["album"]]
-        # Add metadata to file
         cmd += ["--add-metadata"]
 
     if format_choice == "audio":
         cmd += ["-x", "--audio-format", "mp3"]
         if format_id:
-            # Use format_id as bitrate (e.g. 320 for 320k)
             cmd += ["--audio-quality", f"{format_id}K"]
     elif format_id:
         cmd += ["-f", f"{format_id}+bestaudio/best", "--merge-output-format", "mp4"]
@@ -98,14 +302,20 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
     cmd.append(url)
 
     try:
-        popen_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        if sys.platform == 'win32':
-            popen_kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
+        popen_kwargs = get_silent_popen_kwargs(
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        )
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         process = subprocess.Popen(cmd, **popen_kwargs)
         with _lock:
             active_processes[job_id] = process
-        
+
+        last_error = None
         for line in process.stdout:
+            stripped = line.strip()
+            if stripped.startswith("ERROR:"):
+                last_error = stripped.removeprefix("ERROR:").strip()
             match = progress_re.search(line)
             if match:
                 job["percent"] = float(match.group(1))
@@ -118,11 +328,11 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
         process.wait(timeout=DOWNLOAD_TIMEOUT)
         with _lock:
             active_processes.pop(job_id, None)
-        
+
         if process.returncode != 0:
-            if job["status"] == "downloading": # Don't overwrite cancelled status
+            if job["status"] == "downloading":
                 job["status"] = "error"
-                job["error"] = f"Exit code {process.returncode}"
+                job["error"] = last_error or f"Exit code {process.returncode}"
             return
 
         files = glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*"))
@@ -147,23 +357,23 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
 
         job["status"] = "done"
         job["percent"] = 100
-        
-        # Determine final filename
+
         ext = os.path.splitext(chosen)[1]
         title = job.get("title", "").strip()
         if not title:
             title = "download"
-        # Sanitize filename
-        safe_title = "".join(c for c in title if c.isalnum() or c in (' ', '-', '_')).strip()
+        safe_title = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip()
+        if not safe_title:
+            safe_title = "download"
+        save_dir = get_download_dir()
         final_filename = f"{safe_title}{ext}"
-        final_path = os.path.join(USER_DOWNLOADS, final_filename)
-        
-        # Handle duplicates in USER_DOWNLOADS
+        final_path = os.path.join(save_dir, final_filename)
+
         counter = 1
         base_name = safe_title
         while os.path.exists(final_path):
             final_filename = f"{base_name} ({counter}){ext}"
-            final_path = os.path.join(USER_DOWNLOADS, final_filename)
+            final_path = os.path.join(save_dir, final_filename)
             counter += 1
 
         try:
@@ -171,7 +381,6 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
             job["file"] = final_path
             job["filename"] = final_filename
         except Exception as e:
-            # If move fails (e.g. cross-device), try copy + delete
             try:
                 shutil.copy2(chosen, final_path)
                 os.remove(chosen)
@@ -181,15 +390,16 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
                 job["status"] = "error"
                 job["error"] = f"Failed to save file to Downloads: {str(e)}"
                 return
+
     except subprocess.TimeoutExpired:
-        if 'process' in locals():
+        if "process" in locals():
             process.kill()
         with _lock:
             active_processes.pop(job_id, None)
         job["status"] = "error"
         job["error"] = f"Download timed out ({DOWNLOAD_TIMEOUT // 60} min limit)"
     except Exception as e:
-        if 'process' in locals():
+        if "process" in locals():
             process.kill()
         with _lock:
             active_processes.pop(job_id, None)
@@ -197,14 +407,168 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
         job["error"] = str(e)
 
 
-def format_size(b):
-    if b is None: return ""
-    for unit in ['', 'K', 'M', 'G']:
-        if b < 1024: return f"{b:.1f}{unit}B"
-        b /= 1024
-    return f"{b:.1f}TB"
+# ---------------------------------------------------------------------------
+# yt-dlp info helpers & cache
+# ---------------------------------------------------------------------------
+def parse_entries(stdout):
+    """Parse yt-dlp JSON-lines output into a list of entry dicts."""
+    entries = []
+    for line in stdout.strip().split("\n"):
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+            if entry.get("_type") == "playlist":
+                continue
+            info = {
+                "id": entry.get("id"),
+                "url": entry.get("webpage_url") or entry.get("url"),
+                "title": entry.get("title"),
+                "thumbnail": entry.get("thumbnail") or (
+                    entry.get("thumbnails")[0]["url"] if entry.get("thumbnails") else ""
+                ),
+                "duration": entry.get("duration"),
+                "uploader": entry.get("uploader"),
+            }
+            entries.append(info)
+        except (json.JSONDecodeError, KeyError, TypeError):
+            continue
+    return entries
 
 
+def _format_rank(f):
+    """Prefer formats with known size and direct HTTP(S) transport over HLS/unknown-size streams."""
+    has_size = 1 if (f.get("filesize") or f.get("filesize_approx")) else 0
+    proto = (f.get("protocol") or "").lower()
+    is_direct = 1 if (proto.startswith("http") and "m3u8" not in proto) else 0
+    return (has_size, is_direct, f.get("tbr") or 0)
+
+
+def _estimate_size_bytes(f, duration):
+    """Return (bytes, is_estimated) for a format, falling back to bitrate * duration."""
+    exact = f.get("filesize") or f.get("filesize_approx")
+    if exact:
+        return exact, False
+    tbr = f.get("tbr")
+    if tbr and duration and duration > 0:
+        return (tbr * 1000 * duration) / 8, True
+    return 0, False
+
+
+def build_format_list(full_info, format_type):
+    """Build the quality/format options list from full yt-dlp info."""
+    duration = full_info.get("duration") or 0
+    all_formats = full_info.get("formats", [])
+
+    audio_formats = [
+        f for f in all_formats
+        if f.get("acodec") != "none" and f.get("vcodec") == "none"
+    ]
+    best_audio = max(audio_formats, key=_format_rank) if audio_formats else None
+    audio_size, audio_estimated = _estimate_size_bytes(best_audio, duration) if best_audio else (0, False)
+
+    formats = []
+    if format_type == "audio":
+        for br in [320, 256, 192, 128]:
+            size_bytes = (br * 1000 * duration) / 8
+            formats.append({
+                "id": str(br),
+                "label": f"{br}kbps",
+                "bitrate": br,
+                "size": format_size(size_bytes) if duration > 0 else "size unknown",
+            })
+    else:
+        best_by_height = {}
+        for f in all_formats:
+            height = f.get("height")
+            if height and f.get("vcodec", "none") != "none":
+                if height not in best_by_height or _format_rank(f) > _format_rank(best_by_height[height]):
+                    best_by_height[height] = f
+
+        for height, f in best_by_height.items():
+            f_size, f_estimated = _estimate_size_bytes(f, duration)
+            if f_size > 0:
+                needs_audio = f.get("acodec", "none") == "none"
+                total_size = f_size + (audio_size if needs_audio else 0)
+                prefix = "~" if (f_estimated or (needs_audio and audio_estimated)) else ""
+                size_label = f"{prefix}{format_size(total_size)}"
+            else:
+                size_label = "size unknown"
+            formats.append({
+                "id": f["format_id"],
+                "label": f"{height}p",
+                "height": height,
+                "size": size_label,
+            })
+        formats.sort(key=lambda x: x.get("height", 0), reverse=True)
+
+    return formats
+
+
+def _is_playlist_url(url):
+    """Return True for URLs that point to a playlist, channel, or multi-video feed."""
+    parsed = urlparse(url)
+    path = parsed.path.lower()
+    qs = parse_qs(parsed.query)
+    if "/playlist" in path or "/playlists" in path:
+        return True
+    if "list" in qs and "v" not in qs:
+        return True
+    if any(seg in path for seg in ("/@", "/channel/", "/c/", "/user/")) or path.endswith(("/videos", "/shorts", "/streams")):
+        return True
+    return False
+
+
+def _single_info_response(full_info, fallback_url, format_type):
+    """Build the JSON response payload for a single resolved video."""
+    formats = build_format_list(full_info, format_type)
+    return jsonify({
+        "is_list": False,
+        "title": full_info.get("title"),
+        "thumbnail": full_info.get("thumbnail"),
+        "duration": full_info.get("duration"),
+        "uploader": full_info.get("uploader"),
+        "formats": formats,
+        "url": full_info.get("webpage_url") or fallback_url,
+    })
+
+
+def _get_cached_info(url, browser):
+    """Return cached yt-dlp full_info dict for (url, browser) if fresh."""
+    now = time.time()
+    key = (url, browser or "")
+    with _lock:
+        entry = _info_cache.get(key)
+        if not entry:
+            return None
+        ts, info = entry
+        if now - ts > INFO_CACHE_TTL:
+            _info_cache.pop(key, None)
+            return None
+        return info
+
+
+def _set_cached_info(url, browser, info):
+    """Store full_info in the bounded TTL metadata cache."""
+    now = time.time()
+    b_key = browser or ""
+    with _lock:
+        if len(_info_cache) >= INFO_CACHE_MAX:
+            expired = [k for k, (ts, _) in _info_cache.items() if now - ts > INFO_CACHE_TTL]
+            for k in expired:
+                _info_cache.pop(k, None)
+            if len(_info_cache) >= INFO_CACHE_MAX:
+                oldest = min(_info_cache.items(), key=lambda item: item[1][0])[0]
+                _info_cache.pop(oldest, None)
+        _info_cache[(url, b_key)] = (now, info)
+        canonical = info.get("webpage_url")
+        if canonical and canonical != url:
+            _info_cache[(canonical, b_key)] = (now, info)
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -219,54 +583,46 @@ def get_info():
     if not url:
         return jsonify({"error": "No URL provided"}), 400
 
-    # Search if not a URL
     is_search = not (url.startswith("http://") or url.startswith("https://"))
     fetch_id = data.get("fetch_id")
+    use_flat = is_search or _is_playlist_url(url)
+
+    if not use_flat:
+        cached_info = _get_cached_info(url, browser)
+        if cached_info:
+            return _single_info_response(cached_info, url, format_type)
+
     common_opts = ["--no-playlist", "-j"]
     if browser:
         common_opts += ["--cookies-from-browser", browser]
 
-    if is_search:
-        search_query = f"ytsearch5:{url}"
-        cmd = ["yt-dlp", "--flat-playlist"] + common_opts + [search_query]
-    else:
-        # Check if it's a playlist or a single video
-        cmd = ["yt-dlp", "--flat-playlist"] + common_opts + [url]
+    target = f"ytsearch5:{url}" if is_search else url
+    cmd = [sys.executable, "-m", "yt_dlp"] + (["--flat-playlist"] if use_flat else []) + common_opts + [target]
 
     try:
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        popen_kwargs = get_silent_popen_kwargs(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        process = subprocess.Popen(cmd, **popen_kwargs)
         if fetch_id:
             with _lock:
                 active_processes[fetch_id] = process
-        
+
         try:
-            entries = []
             stdout, stderr = process.communicate(timeout=FETCH_TIMEOUT)
-            
+
             if process.returncode != 0:
                 return jsonify({"error": stderr.strip().split("\n")[-1] or "Failed to fetch info"}), 400
 
-            for line in stdout.strip().split("\n"):
-                if not line: continue
+            raw_lines = [line for line in stdout.strip().split("\n") if line.strip()]
+            if not use_flat and len(raw_lines) == 1:
                 try:
-                    entry = json.loads(line)
-                    # yt-dlp might return an entry for the playlist itself or for videos
-                    if entry.get("_type") == "playlist":
-                        # If it's the playlist root, it might have 'entries' if flat-playlist didn't flatten enough
-                        # but usually with flat-playlist it returns multiple lines of _type: url
-                        continue
-                    
-                    info = {
-                        "id": entry.get("id"),
-                        "url": entry.get("webpage_url") or entry.get("url"),
-                        "title": entry.get("title"),
-                        "thumbnail": entry.get("thumbnail") or (entry.get("thumbnails")[0]["url"] if entry.get("thumbnails") else ""),
-                        "duration": entry.get("duration"),
-                        "uploader": entry.get("uploader"),
-                    }
-                    entries.append(info)
-                except (json.JSONDecodeError, KeyError, TypeError):
-                    continue
+                    full_info = json.loads(raw_lines[0])
+                    if full_info.get("formats") and full_info.get("_type") != "playlist":
+                        _set_cached_info(url, browser, full_info)
+                        return _single_info_response(full_info, url, format_type)
+                except json.JSONDecodeError:
+                    pass
+
+            entries = parse_entries(stdout)
         finally:
             if fetch_id:
                 with _lock:
@@ -275,75 +631,24 @@ def get_info():
         if not entries:
             return jsonify({"error": "No results found"}), 400
 
-        # If it's a single non-search URL and we only got one entry, 
-        # we might want more detailed info (like formats)
         if not is_search and len(entries) == 1:
-            full_cmd = ["yt-dlp", "--no-playlist", "-j", entries[0]["url"]]
+            full_cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "-j", entries[0]["url"]]
             if browser:
                 full_cmd += ["--cookies-from-browser", browser]
-            
-            # Sub-fetch for detailed info
-            sub_process = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            sub_process = subprocess.Popen(full_cmd, **popen_kwargs)
             if fetch_id:
                 with _lock:
                     active_processes[fetch_id] = sub_process
-            
+
             try:
                 stdout, stderr = sub_process.communicate(timeout=FETCH_TIMEOUT)
                 if sub_process.returncode != 0:
                     return jsonify({"error": stderr.strip().split("\n")[-1] or "Detailed fetch failed or cancelled"}), 400
-                
+
                 full_info = json.loads(stdout)
-                
-                # Get best audio size to add to video size for accurate totals
-                audio_formats = [f for f in full_info.get("formats", []) if f.get("acodec") != "none" and f.get("vcodec") == "none"]
-                best_audio = max(audio_formats, key=lambda x: x.get("tbr") or 0) if audio_formats else None
-                audio_size = (best_audio.get("filesize") or best_audio.get("filesize_approx") or 0) if best_audio else 0
-
-                # Build quality options
-                best_by_height = {}
-                for f in full_info.get("formats", []):
-                    height = f.get("height")
-                    if height and f.get("vcodec", "none") != "none":
-                        tbr = f.get("tbr") or 0
-                        if height not in best_by_height or tbr > (best_by_height[height].get("tbr") or 0):
-                            best_by_height[height] = f
-
-                formats = []
-                if format_type == "audio":
-                    # Generate standard bitrates for audio
-                    duration = full_info.get("duration") or 0
-                    for br in [320, 256, 192, 128]:
-                        # Size = (Bitrate kbps * 1000 * duration) / 8
-                        size_bytes = (br * 1000 * duration) / 8
-                        formats.append({
-                            "id": str(br),
-                            "label": f"{br}kbps",
-                            "bitrate": br,
-                            "size": format_size(size_bytes) if duration > 0 else "size unknown"
-                        })
-                else:
-                    for height, f in best_by_height.items():
-                        f_size = (f.get("filesize") or f.get("filesize_approx") or 0)
-                        total_size = f_size + audio_size
-                        size_label = format_size(total_size) if total_size > 0 else "size unknown"
-                        formats.append({
-                            "id": f["format_id"], 
-                            "label": f"{height}p", 
-                            "height": height,
-                            "size": size_label
-                        })
-                    formats.sort(key=lambda x: x.get("height", 0), reverse=True)
-                
-                return jsonify({
-                    "is_list": False,
-                    "title": full_info.get("title"),
-                    "thumbnail": full_info.get("thumbnail"),
-                    "duration": full_info.get("duration"),
-                    "uploader": full_info.get("uploader"),
-                    "formats": formats,
-                    "url": full_info.get("webpage_url") or entries[0]["url"]
-                })
+                _set_cached_info(entries[0]["url"], browser, full_info)
+                return _single_info_response(full_info, entries[0]["url"], format_type)
             finally:
                 if fetch_id:
                     with _lock:
@@ -351,7 +656,7 @@ def get_info():
 
         return jsonify({
             "is_list": True,
-            "entries": entries
+            "entries": entries,
         })
     except subprocess.TimeoutExpired:
         return jsonify({"error": "Timed out fetching video info"}), 400
@@ -368,16 +673,28 @@ def start_download():
     title = data.get("title", "")
     metadata = data.get("metadata")
     browser = data.get("browser")
+    embed_subs = bool(data.get("embed_subs", False))
+    embed_thumb = bool(data.get("embed_thumb", False))
+    sponsorblock = bool(data.get("sponsorblock", False))
 
     if not url:
         return jsonify({"error": "No URL provided"}), 400
+
+    try:
+        trim_section = _build_trim_section(data.get("trim_start"), data.get("trim_end"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     cleanup_jobs()
     job_id = uuid.uuid4().hex[:10]
     with _lock:
         jobs[job_id] = {"status": "downloading", "url": url, "title": title, "created": time.time()}
 
-    thread = threading.Thread(target=run_download, args=(job_id, url, format_choice, format_id, metadata, browser))
+    thread = threading.Thread(
+        target=run_download,
+        args=(job_id, url, format_choice, format_id, metadata, browser,
+              trim_section, embed_subs, embed_thumb, sponsorblock),
+    )
     thread.daemon = True
     thread.start()
 
@@ -415,44 +732,193 @@ def cancel_download(job_id):
     with _lock:
         process = active_processes.get(job_id)
         job = jobs.get(job_id)
-    
+
     if process:
         process.kill()
         with _lock:
             active_processes.pop(job_id, None)
-    
+
     if job:
         job["status"] = "error"
         job["error"] = "Cancelled by user"
-        
-        # Cleanup partial files
+
         files = glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*"))
         for f in files:
             try:
                 os.remove(f)
             except OSError:
                 pass
-                
+
     return jsonify({"success": True})
 
 
 @app.route("/api/open-folder", methods=["POST"])
 def open_folder():
     try:
-        if sys.platform == 'win32':
-            os.startfile(USER_DOWNLOADS)
-        elif sys.platform == 'darwin':
-            subprocess.run(['open', USER_DOWNLOADS])
+        target_dir = get_download_dir()
+        if sys.platform == "win32":
+            os.startfile(target_dir)
+        elif sys.platform == "darwin":
+            subprocess.run(["open", target_dir])
         else:
-            subprocess.run(['xdg-open', USER_DOWNLOADS])
-        return jsonify({"success": True})
+            subprocess.run(["xdg-open", target_dir])
+        return jsonify({"success": True, "download_dir": target_dir})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/settings", methods=["GET", "POST"])
+def handle_settings():
+    if request.method == "GET":
+        ff = get_ffmpeg_status()
+        return jsonify({
+            "download_dir": get_download_dir(),
+            "default_download_dir": DEFAULT_DOWNLOADS,
+            "ytdlp_version": get_ytdlp_version(),
+            "ytdlp_mode": "python",
+            "ffmpeg_available": ff["available"],
+            "ffmpeg_version": ff["version"],
+            "can_install_ffmpeg": sys.platform == "win32",
+        })
+    data = request.json or {}
+    try:
+        updated_dir = set_download_dir(data.get("download_dir", ""))
+        return jsonify({
+            "success": True,
+            "download_dir": updated_dir,
+            "default_download_dir": DEFAULT_DOWNLOADS,
+        })
+    except Exception as exc:
+        return jsonify({"error": f"Invalid folder path: {exc}"}), 400
+
+
+@app.route("/api/choose-folder", methods=["POST"])
+def choose_folder():
+    current_dir = get_download_dir()
+    if sys.platform == "win32":
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$form = New-Object System.Windows.Forms.Form; "
+            "$form.TopMost = $true; "
+            "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$dlg.Description = 'Choose download folder for ReClip'; "
+            "$dlg.ShowNewFolderButton = $true; "
+            f"$dlg.SelectedPath = '{current_dir.replace(chr(39), chr(39)*2)}'; "
+            "if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { "
+            "Write-Output $dlg.SelectedPath }"
+        )
+        cmd = ["powershell", "-NoProfile", "-STA", "-Command", ps_script]
+    elif sys.platform == "darwin":
+        cmd = ["osascript", "-e", 'POSIX path of (choose folder with prompt "Choose download folder for ReClip")']
+    else:
+        return jsonify({"error": "Folder picker is unavailable in this environment; enter a path directly."}), 400
+
+    try:
+        kwargs = get_silent_popen_kwargs(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = subprocess.run(cmd, timeout=120, **kwargs)
+        selected = res.stdout.strip()
+        if selected:
+            saved_dir = set_download_dir(selected)
+            return jsonify({"selected": True, "download_dir": saved_dir})
+        return jsonify({"selected": False, "download_dir": current_dir})
+    except Exception as exc:
+        return jsonify({"error": f"Could not open folder picker: {exc}"}), 500
+
+
+@app.route("/api/update-engine", methods=["POST"])
+def update_engine():
+    if not _update_lock.acquire(blocking=False):
+        return jsonify({"error": "Engine update already in progress"}), 409
+    try:
+        prev_version = get_ytdlp_version(force_refresh=True)
+        kwargs = get_silent_popen_kwargs(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        pip_ipv4_script = (
+            "import socket, runpy, sys; "
+            "orig = socket.getaddrinfo; "
+            "socket.getaddrinfo = lambda h, p, f=0, *a, **k: orig(h, p, socket.AF_INET if f == 0 else f, *a, **k); "
+            "sys.argv = ['pip', 'install', '-q', '-U', 'yt-dlp', 'yt-dlp-ejs', 'mutagen']; "
+            "runpy.run_module('pip', run_name='__main__')"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", pip_ipv4_script],
+            timeout=120,
+            **kwargs,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "pip update failed")
+        new_version = get_ytdlp_version(force_refresh=True)
+        updated = new_version != prev_version
+        msg = f"Updated yt-dlp to {new_version}" if updated else f"Already up to date ({new_version})"
+        return jsonify({
+            "updated": updated,
+            "version": new_version,
+            "mode": "python",
+            "message": msg,
+        })
+    except Exception as exc:
+        return jsonify({"error": f"Failed to update yt-dlp: {exc}"}), 500
+    finally:
+        _update_lock.release()
+
+
+@app.route("/api/install-ffmpeg", methods=["POST"])
+def install_ffmpeg():
+    if not _update_lock.acquire(blocking=False):
+        return jsonify({"error": "Engine operation already in progress"}), 409
+    try:
+        current = get_ffmpeg_status(force_refresh=True)
+        if current["available"]:
+            return jsonify({
+                "installed": False,
+                "already_available": True,
+                "version": current["version"],
+                "message": f"FFmpeg already available ({current['version']})",
+            })
+        if sys.platform != "win32":
+            return jsonify({"error": "Install ffmpeg using your system package manager (e.g. brew or apt)."}), 400
+
+        bin_dir = os.path.dirname(USER_FFMPEG_PATH)
+        os.makedirs(bin_dir, exist_ok=True)
+        tmp_zip = os.path.join(APP_DATA_DIR, "ffmpeg.zip.tmp")
+        try:
+            urllib.request.urlretrieve(FFMPEG_RELEASE_ZIP, tmp_zip)
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                extracted = False
+                for member in zf.namelist():
+                    base_name = os.path.basename(member).lower()
+                    if base_name in ("ffmpeg.exe", "ffprobe.exe"):
+                        dest = os.path.join(bin_dir, os.path.basename(member))
+                        with zf.open(member) as src, open(dest + ".tmp", "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        os.replace(dest + ".tmp", dest)
+                        if base_name == "ffmpeg.exe":
+                            extracted = True
+                if not extracted:
+                    raise RuntimeError("ffmpeg.exe not found inside archive")
+        finally:
+            if os.path.exists(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
+
+        status = get_ffmpeg_status(force_refresh=True)
+        if not status["available"]:
+            raise RuntimeError("Installed ffmpeg failed verification")
+        return jsonify({
+            "installed": True,
+            "version": status["version"],
+            "message": f"Installed FFmpeg {status['version']}",
+        })
+    except Exception as exc:
+        return jsonify({"error": f"Failed to install FFmpeg: {exc}"}), 500
+    finally:
+        _update_lock.release()
+
+
 if __name__ == "__main__":
     import logging
-    logging.getLogger('waitress.queue').setLevel(logging.ERROR)
+    logging.getLogger("waitress.queue").setLevel(logging.ERROR)
     port = int(os.environ.get("PORT", 8899))
     host = os.environ.get("HOST", "127.0.0.1")
     print(f"\n  ReClip Version 1.0 is live at http://{host}:{port}")

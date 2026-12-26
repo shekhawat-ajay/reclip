@@ -11,12 +11,19 @@ A self-hosted, open-source video and audio downloader with a clean web UI. Paste
 
 - Download videos from 1000+ supported sites (via [yt-dlp](https://github.com/yt-dlp/yt-dlp))
 - MP4 video or MP3 audio extraction
-- Quality/resolution picker with file size estimates
-- Bulk downloads — paste multiple URLs at once
+- Quality/resolution picker with accurate per-resolution file sizes
+- Single-pass URL fetch with 10-minute in-memory metadata cache (instant MP4/MP3 switching)
+- Clip trimming — set optional start and end timestamps (`SS`, `MM:SS`, `HH:MM:SS`)
+- Bulk downloads with configurable parallel queue (1, 2, or 3 simultaneous downloads)
+- Clipboard watcher — auto-adds copied video links when returning to the tab
 - YouTube search — type a query instead of a URL
 - Playlist import with batch selection
 - Metadata editing (title, artist, album for MP3)
-- Universal cancellation — cancel any fetch or download mid-flight
+- Optional English subtitle embedding (MP4) and thumbnail/cover art embedding (MP3/MP4)
+- Optional SponsorBlock integration (auto-removes sponsor and self-promo segments)
+- Custom save folder picker (persisted across sessions) with one-click reset
+- Live `yt-dlp` and `ffmpeg` status badges with one-click engine updater (IPv4-safe `pip`)
+- Universal cancellation — cancel any fetch or download (or stop the whole parallel batch)
 - Global batch progress bar
 - Drag & drop links from another tab
 - Desktop notifications when downloads finish
@@ -71,7 +78,7 @@ YouTube, TikTok, Instagram, Twitter/X, Reddit, Facebook, Vimeo, Twitch, Dailymot
 - **Backend:** Python + Flask + Waitress
 - **Frontend:** Vanilla HTML/CSS/JS (single file, no build step)
 - **Download engine:** [yt-dlp](https://github.com/yt-dlp/yt-dlp) + [ffmpeg](https://ffmpeg.org/)
-- **Dependencies:** 3 (Flask, yt-dlp, Waitress)
+- **Dependencies:** 5 (Flask, yt-dlp, yt-dlp-ejs, mutagen, Waitress)
 
 ## Disclaimer
 

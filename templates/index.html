@@ -1387,6 +1387,9 @@
     }
 
     function friendlyError(err) {
+      if (err === 'Failed to fetch' || err.includes('Failed to fetch')) {
+        return 'Cannot reach the ReClip server. Please make sure ReClip is running and refresh.';
+      }
       if (err.includes('Could not copy Chrome cookie database')) {
         return 'Your browser (Brave/Chrome) is locking its cookie database. Please close the browser briefly and try again.';
       }

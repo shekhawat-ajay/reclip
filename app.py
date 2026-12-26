@@ -246,8 +246,38 @@ def _build_trim_section(trim_start, trim_end):
     return f"*{start or '0'}-{end or 'inf'}"
 
 
+ALLOWED_AUDIO_FORMATS = {"mp3", "m4a", "flac", "wav"}
+ALLOWED_VIDEO_CONTAINERS = {"mp4", "mkv", "webm"}
+FILENAME_TEMPLATES = {"title", "uploader_title", "title_date"}
+_SUB_LANG_RE = re.compile(r"^(?:all|[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?)$")
+
+
+def _sanitize_component(text, fallback="download"):
+    """Keep only safe filename characters and trim whitespace."""
+    cleaned = "".join(c for c in (text or "").strip() if c.isalnum() or c in (" ", "-", "_")).strip()
+    return cleaned[:120].strip() if cleaned else fallback
+
+
+def _format_output_stem(template_key, title, uploader="", upload_date=""):
+    """Build a sanitized output filename stem according to template_key."""
+    safe_title = _sanitize_component(title, "download")
+    safe_uploader = _sanitize_component(uploader, "")
+    formatted_date = ""
+    raw_date = (upload_date or "").strip()
+    if re.fullmatch(r"\d{8}", raw_date):
+        formatted_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
+    if template_key == "uploader_title" and safe_uploader:
+        return f"{safe_uploader} - {safe_title}"
+    if template_key == "title_date" and formatted_date:
+        return f"{safe_title} ({formatted_date})"
+    return safe_title
+
+
 def run_download(job_id, url, format_choice, format_id, metadata=None, browser=None,
-                 trim_section=None, embed_subs=False, embed_thumb=False, sponsorblock=False):
+                 trim_section=None, embed_subs=False, embed_thumb=False, sponsorblock=False,
+                 audio_format="mp3", video_container="mp4", sub_lang="en",
+                 save_subs_external=False, filename_template="title",
+                 uploader="", upload_date="", playlist_subfolder=False, playlist_title=""):
     with _lock:
         job = jobs[job_id]
     out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
@@ -275,8 +305,12 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
     if embed_thumb:
         cmd += ["--embed-thumbnail"]
 
-    if embed_subs and format_choice != "audio":
-        cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", "en", "--embed-subs"]
+    if (embed_subs or save_subs_external) and format_choice != "audio":
+        cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", sub_lang]
+        if embed_subs:
+            cmd += ["--embed-subs"]
+        if save_subs_external:
+            cmd += ["--convert-subs", "srt"]
 
     if sponsorblock:
         cmd += ["--sponsorblock-remove", "sponsor,selfpromo"]
@@ -290,14 +324,15 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
             cmd += ["--replace-in-metadata", "album", ".*", metadata["album"]]
         cmd += ["--add-metadata"]
 
+    target_ext = audio_format if format_choice == "audio" else video_container
     if format_choice == "audio":
-        cmd += ["-x", "--audio-format", "mp3"]
-        if format_id:
+        cmd += ["-x", "--audio-format", audio_format]
+        if format_id and audio_format in ("mp3", "m4a"):
             cmd += ["--audio-quality", f"{format_id}K"]
     elif format_id:
-        cmd += ["-f", f"{format_id}+bestaudio/best", "--merge-output-format", "mp4"]
+        cmd += ["-f", f"{format_id}+bestaudio/best", "--merge-output-format", video_container]
     else:
-        cmd += ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4"]
+        cmd += ["-f", "bestvideo+bestaudio/best", "--merge-output-format", video_container]
 
     cmd.append(url)
 
@@ -341,14 +376,19 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
             job["error"] = "Download completed but no file was found"
             return
 
-        if format_choice == "audio":
-            target = [f for f in files if f.endswith(".mp3")]
-            chosen = target[0] if target else files[0]
-        else:
-            target = [f for f in files if f.endswith(".mp4")]
-            chosen = target[0] if target else files[0]
+        sub_exts = (".srt", ".vtt", ".ass", ".lrc")
+        media_files = [f for f in files if os.path.splitext(f)[1].lower() not in sub_exts]
+        sub_files = [f for f in files if os.path.splitext(f)[1].lower() in sub_exts]
 
-        for f in files:
+        if not media_files:
+            job["status"] = "error"
+            job["error"] = "Download completed but no media file was found"
+            return
+
+        target = [f for f in media_files if f.lower().endswith(f".{target_ext}")]
+        chosen = target[0] if target else media_files[0]
+
+        for f in media_files:
             if f != chosen:
                 try:
                     os.remove(f)
@@ -359,20 +399,21 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
         job["percent"] = 100
 
         ext = os.path.splitext(chosen)[1]
-        title = job.get("title", "").strip()
-        if not title:
-            title = "download"
-        safe_title = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip()
-        if not safe_title:
-            safe_title = "download"
+        base_name = _format_output_stem(filename_template, job.get("title", ""), uploader, upload_date)
         save_dir = get_download_dir()
-        final_filename = f"{safe_title}{ext}"
+        if playlist_subfolder and playlist_title:
+            safe_pl = _sanitize_component(playlist_title, "")
+            if safe_pl:
+                save_dir = os.path.join(save_dir, safe_pl)
+                os.makedirs(save_dir, exist_ok=True)
+        final_filename = f"{base_name}{ext}"
         final_path = os.path.join(save_dir, final_filename)
 
         counter = 1
-        base_name = safe_title
+        final_stem = base_name
         while os.path.exists(final_path):
-            final_filename = f"{base_name} ({counter}){ext}"
+            final_stem = f"{base_name} ({counter})"
+            final_filename = f"{final_stem}{ext}"
             final_path = os.path.join(save_dir, final_filename)
             counter += 1
 
@@ -390,6 +431,27 @@ def run_download(job_id, url, format_choice, format_id, metadata=None, browser=N
                 job["status"] = "error"
                 job["error"] = f"Failed to save file to Downloads: {str(e)}"
                 return
+
+        if save_subs_external and sub_files:
+            for sf in sub_files:
+                prefix = f"{job_id}."
+                sf_name = os.path.basename(sf)
+                suffix = sf_name[len(prefix):] if sf_name.startswith(prefix) else os.path.splitext(sf_name)[1].lstrip(".")
+                dest_sub = os.path.join(save_dir, f"{final_stem}.{suffix}")
+                try:
+                    shutil.move(sf, dest_sub)
+                except Exception:
+                    try:
+                        shutil.copy2(sf, dest_sub)
+                        os.remove(sf)
+                    except OSError:
+                        pass
+        else:
+            for sf in sub_files:
+                try:
+                    os.remove(sf)
+                except OSError:
+                    pass
 
     except subprocess.TimeoutExpired:
         if "process" in locals():
@@ -528,6 +590,7 @@ def _single_info_response(full_info, fallback_url, format_type):
         "thumbnail": full_info.get("thumbnail"),
         "duration": full_info.get("duration"),
         "uploader": full_info.get("uploader"),
+        "upload_date": full_info.get("upload_date") or "",
         "formats": formats,
         "url": full_info.get("webpage_url") or fallback_url,
     })
@@ -654,8 +717,25 @@ def get_info():
                     with _lock:
                         active_processes.pop(fetch_id, None)
 
+        playlist_title = ""
+        if not is_search:
+            for line in stdout.strip().split("\n"):
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                    if entry.get("playlist_title"):
+                        playlist_title = entry["playlist_title"]
+                        break
+                    if entry.get("_type") == "playlist" and entry.get("title"):
+                        playlist_title = entry["title"]
+                        break
+                except (json.JSONDecodeError, TypeError):
+                    continue
+
         return jsonify({
             "is_list": True,
+            "playlist_title": playlist_title,
             "entries": entries,
         })
     except subprocess.TimeoutExpired:
@@ -676,6 +756,23 @@ def start_download():
     embed_subs = bool(data.get("embed_subs", False))
     embed_thumb = bool(data.get("embed_thumb", False))
     sponsorblock = bool(data.get("sponsorblock", False))
+    audio_format = str(data.get("audio_format", "mp3")).lower()
+    if audio_format not in ALLOWED_AUDIO_FORMATS:
+        audio_format = "mp3"
+    video_container = str(data.get("video_container", "mp4")).lower()
+    if video_container not in ALLOWED_VIDEO_CONTAINERS:
+        video_container = "mp4"
+    sub_lang = str(data.get("sub_lang", "en")).strip()
+    if not _SUB_LANG_RE.match(sub_lang):
+        sub_lang = "en"
+    save_subs_external = bool(data.get("save_subs_external", False))
+    filename_template = str(data.get("filename_template", "title"))
+    if filename_template not in FILENAME_TEMPLATES:
+        filename_template = "title"
+    uploader = str(data.get("uploader", "") or "")
+    upload_date = str(data.get("upload_date", "") or "")
+    playlist_subfolder = bool(data.get("playlist_subfolder", False))
+    playlist_title = str(data.get("playlist_title", "") or "")
 
     if not url:
         return jsonify({"error": "No URL provided"}), 400
@@ -693,7 +790,9 @@ def start_download():
     thread = threading.Thread(
         target=run_download,
         args=(job_id, url, format_choice, format_id, metadata, browser,
-              trim_section, embed_subs, embed_thumb, sponsorblock),
+              trim_section, embed_subs, embed_thumb, sponsorblock,
+              audio_format, video_container, sub_lang, save_subs_external,
+              filename_template, uploader, upload_date, playlist_subfolder, playlist_title),
     )
     thread.daemon = True
     thread.start()
@@ -763,6 +862,26 @@ def open_folder():
         else:
             subprocess.run(["xdg-open", target_dir])
         return jsonify({"success": True, "download_dir": target_dir})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/reveal-file/<job_id>", methods=["POST"])
+def reveal_file(job_id):
+    with _lock:
+        job = jobs.get(job_id)
+    file_path = job.get("file") if job else None
+    if not file_path or not os.path.exists(file_path):
+        return open_folder()
+    try:
+        norm = os.path.normpath(file_path)
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", "/select,", norm])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", norm])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(norm)])
+        return jsonify({"success": True, "file": norm})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 

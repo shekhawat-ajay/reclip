@@ -1032,10 +1032,59 @@
 
       <div class="setting-group">
         <input type="checkbox" id="embedSubs" onchange="saveAdvanced()">
-        <label for="embedSubs">Embed Subtitles (MP4)</label>
+        <label for="embedSubs">Embed Subtitles</label>
+      </div>
+      <div class="setting-group">
+        <input type="checkbox" id="saveSubsExternal" onchange="saveAdvanced()">
+        <label for="saveSubsExternal">Save External Subtitles (.srt)</label>
+      </div>
+      <div class="setting-group" style="margin-left:25px">
+        <label for="subLang">Subtitle Language:</label>
+        <select id="subLang" onchange="saveAdvanced()" style="max-width:140px">
+          <option value="en">English (en)</option>
+          <option value="es">Spanish (es)</option>
+          <option value="fr">French (fr)</option>
+          <option value="de">German (de)</option>
+          <option value="hi">Hindi (hi)</option>
+          <option value="ja">Japanese (ja)</option>
+          <option value="pt">Portuguese (pt)</option>
+          <option value="ar">Arabic (ar)</option>
+          <option value="zh">Chinese (zh)</option>
+          <option value="all">All available</option>
+        </select>
       </div>
       <div class="setting-hint">
-        Embeds English subtitles (including auto-generated captions) when available.
+        Downloads subtitles (including auto-generated captions) for video downloads.
+      </div>
+
+      <div class="setting-group">
+        <label for="audioFormat">Audio Format:</label>
+        <select id="audioFormat" onchange="saveAdvanced()" style="max-width:120px">
+          <option value="mp3">MP3</option>
+          <option value="m4a">M4A</option>
+          <option value="flac">FLAC</option>
+          <option value="wav">WAV</option>
+        </select>
+        <label for="videoContainer" style="margin-left:8px">Container:</label>
+        <select id="videoContainer" onchange="saveAdvanced()" style="max-width:120px">
+          <option value="mp4">MP4</option>
+          <option value="mkv">MKV</option>
+          <option value="webm">WEBM</option>
+        </select>
+      </div>
+
+      <div class="setting-group">
+        <label for="filenameTemplate">Filename:</label>
+        <select id="filenameTemplate" onchange="saveAdvanced()" style="max-width:180px">
+          <option value="title">Title</option>
+          <option value="uploader_title">Uploader - Title</option>
+          <option value="title_date">Title (Date)</option>
+        </select>
+      </div>
+
+      <div class="setting-group">
+        <input type="checkbox" id="playlistSubfolder" onchange="saveAdvanced()">
+        <label for="playlistSubfolder">Save playlists into a subfolder</label>
       </div>
 
       <div class="setting-group">
@@ -1383,6 +1432,12 @@
       const enabled = document.getElementById('useCookies').checked;
       const browser = document.getElementById('cookieBrowser').value;
       const embedSubs = document.getElementById('embedSubs').checked;
+      const saveSubsExternal = document.getElementById('saveSubsExternal').checked;
+      const subLang = document.getElementById('subLang').value;
+      const audioFormat = document.getElementById('audioFormat').value;
+      const videoContainer = document.getElementById('videoContainer').value;
+      const filenameTemplate = document.getElementById('filenameTemplate').value;
+      const playlistSubfolder = document.getElementById('playlistSubfolder').checked;
       const embedThumb = document.getElementById('embedThumb').checked;
       const sponsorBlock = document.getElementById('sponsorBlock').checked;
       const watchClipboard = document.getElementById('watchClipboard').checked;
@@ -1390,6 +1445,12 @@
       localStorage.setItem('reclip-cookies-enabled', enabled);
       localStorage.setItem('reclip-cookies-browser', browser);
       localStorage.setItem('reclip-embed-subs', embedSubs);
+      localStorage.setItem('reclip-save-subs-external', saveSubsExternal);
+      localStorage.setItem('reclip-sub-lang', subLang);
+      localStorage.setItem('reclip-audio-format', audioFormat);
+      localStorage.setItem('reclip-video-container', videoContainer);
+      localStorage.setItem('reclip-filename-template', filenameTemplate);
+      localStorage.setItem('reclip-playlist-subfolder', playlistSubfolder);
       localStorage.setItem('reclip-embed-thumb', embedThumb);
       localStorage.setItem('reclip-sponsorblock', sponsorBlock);
       localStorage.setItem('reclip-watch-clipboard', watchClipboard);
@@ -1402,6 +1463,12 @@
       const enabled = localStorage.getItem('reclip-cookies-enabled') === 'true';
       const browser = localStorage.getItem('reclip-cookies-browser') || 'chrome';
       const embedSubs = localStorage.getItem('reclip-embed-subs') === 'true';
+      const saveSubsExternal = localStorage.getItem('reclip-save-subs-external') === 'true';
+      const subLang = localStorage.getItem('reclip-sub-lang') || 'en';
+      const audioFormat = localStorage.getItem('reclip-audio-format') || 'mp3';
+      const videoContainer = localStorage.getItem('reclip-video-container') || 'mp4';
+      const filenameTemplate = localStorage.getItem('reclip-filename-template') || 'title';
+      const playlistSubfolder = localStorage.getItem('reclip-playlist-subfolder') === 'true';
       const embedThumb = localStorage.getItem('reclip-embed-thumb') === 'true';
       const sponsorBlock = localStorage.getItem('reclip-sponsorblock') === 'true';
       const watchClipboard = localStorage.getItem('reclip-watch-clipboard') === 'true';
@@ -1409,6 +1476,12 @@
       document.getElementById('useCookies').checked = enabled;
       document.getElementById('cookieBrowser').value = browser;
       document.getElementById('embedSubs').checked = embedSubs;
+      document.getElementById('saveSubsExternal').checked = saveSubsExternal;
+      document.getElementById('subLang').value = subLang;
+      document.getElementById('audioFormat').value = audioFormat;
+      document.getElementById('videoContainer').value = videoContainer;
+      document.getElementById('filenameTemplate').value = filenameTemplate;
+      document.getElementById('playlistSubfolder').checked = playlistSubfolder;
       document.getElementById('embedThumb').checked = embedThumb;
       document.getElementById('sponsorBlock').checked = sponsorBlock;
       document.getElementById('watchClipboard').checked = watchClipboard;
@@ -1707,6 +1780,7 @@
                 const isDup = history.some(h => h.url === entry.url);
                 cardData.push({
                   ...entry,
+                  playlistTitle: data.playlist_title || '',
                   status: 'selection',
                   selected: !isDup,
                   isDuplicate: isDup
@@ -1724,6 +1798,7 @@
                 thumbnail: data.thumbnail || '',
                 duration: data.duration,
                 uploader: data.uploader || '',
+                upload_date: data.upload_date || '',
                 formats: data.formats || [],
                 selectedFormatId: data.formats?.[0]?.id || null,
                 selected: !isDup,
@@ -1933,7 +2008,8 @@
         
         updateTotalProgress(currentIdx, selectedIndices.length);
         const fetchId = Math.random().toString(16).slice(2, 12);
-        cardData[idx] = { url: cardData[idx].url, status: 'loading', fetchId };
+        const prevPlaylistTitle = cardData[idx].playlistTitle || '';
+        cardData[idx] = { url: cardData[idx].url, playlistTitle: prevPlaylistTitle, status: 'loading', fetchId };
         renderCard(idx);
         updateBatchControls();
         
@@ -2260,7 +2336,7 @@
           </div>
         `;
       } else if (c.status === 'done') {
-        actionHtml = `<button class="card-dl-btn done" onclick="openDownloadsFolder()">Open Folder</button>
+        actionHtml = `<button class="card-dl-btn done" onclick="revealFile('${esc(c.jobId || '')}')">Show in Folder</button>
           <span class="card-status done">Saved as: ${esc(c.filename || '')}</span>`;
       } else if (c.status === 'error') {
         actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})" ${busy ? 'disabled' : ''}>Retry</button>
@@ -2321,6 +2397,15 @@
             trim_start: c.trimStart || '',
             trim_end: c.trimEnd || '',
             embed_subs: document.getElementById('embedSubs').checked,
+            save_subs_external: document.getElementById('saveSubsExternal').checked,
+            sub_lang: document.getElementById('subLang').value,
+            audio_format: document.getElementById('audioFormat').value,
+            video_container: document.getElementById('videoContainer').value,
+            filename_template: document.getElementById('filenameTemplate').value,
+            playlist_subfolder: document.getElementById('playlistSubfolder').checked,
+            playlist_title: c.playlistTitle || '',
+            uploader: (c.metadata && c.metadata.artist) || c.uploader || '',
+            upload_date: c.upload_date || '',
             embed_thumb: document.getElementById('embedThumb').checked,
             sponsorblock: document.getElementById('sponsorBlock').checked
           }),
@@ -2389,6 +2474,17 @@
         await fetch('/api/open-folder', { method: 'POST' });
       } catch (err) {
         console.error('Failed to open folder:', err);
+      }
+    }
+
+    async function revealFile(jobId) {
+      if (!jobId) {
+        return openDownloadsFolder();
+      }
+      try {
+        await fetch(`/api/reveal-file/${jobId}`, { method: 'POST' });
+      } catch (err) {
+        console.error('Failed to reveal file:', err);
       }
     }
   </script>

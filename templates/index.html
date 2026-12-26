@@ -1156,10 +1156,14 @@
       <i data-lucide="folder-open" style="width:14px;height:14px"></i> Downloads
     </button>
 
+    <div id="playlistFilterWrap" style="display:none; margin-top:16px;">
+      <input type="text" id="playlistFilter" class="setting-path-input" style="width:100%" placeholder="Filter playlist tracks by title or artist..." oninput="applyPlaylistFilter(this.value)">
+    </div>
+
     <div id="cards" class="cards"></div>
 
     <div id="batch-bar" class="dl-all-bar" style="display:none">
-      <div id="batch-info" class="batch-count">0 of 0 selected</div>
+      <div id="batch-info" class="batch-count">0 of 0 selected<span id="batchSummary" class="setting-status" style="margin-left:8px"></span></div>
       <div class="batch-quality-wrapper" id="batchQualityWrapper" style="display:none">
         <label>Quality</label>
         <select id="batchQuality" class="batch-quality-select" onchange="applyGlobalQuality(this.value)">
@@ -1167,6 +1171,7 @@
         </select>
       </div>
       <div class="batch-actions">
+        <button class="batch-btn" id="retryFailedBtn" onclick="retryFailed()" style="display:none">Retry Failed</button>
         <button class="batch-btn" onclick="selectAll(true)">All</button>
         <button class="batch-btn" onclick="selectAll(false)">None</button>
         <button class="batch-btn primary" id="batchActionBtn" onclick="onBatchAction()">Download</button>
@@ -1694,8 +1699,9 @@
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); }
     });
     
-    // Restore search bar state
+    // Restore search bar & pending queue state
     document.getElementById('urls').value = localStorage.getItem('reclip-urls') || '';
+    restoreQueueState();
     updateResetButton();
 
     function isBusy() {
@@ -1859,6 +1865,12 @@
       const total = cardData.length;
       const selected = cardData.filter(c => c.selected).length;
       const hasSelection = cardData.some(c => c.status === 'selection');
+      const filterWrap = document.getElementById('playlistFilterWrap');
+      if (filterWrap) {
+        filterWrap.style.display = total > 1 ? 'block' : 'none';
+      }
+
+      saveQueueState();
 
       if (total <= 1) {
         bar.style.display = 'none';
@@ -1866,8 +1878,22 @@
       }
 
       const busy = isBusy();
+      const doneCount = cardData.filter(c => c.status === 'done').length;
+      const failedCount = cardData.filter(c => c.status === 'error' || c.status === 'info-error').length;
       bar.style.display = 'flex';
-      info.textContent = `${selected} of ${total} selected`;
+      info.firstChild.textContent = `${selected} of ${total} selected`;
+      const summaryEl = document.getElementById('batchSummary');
+      if (summaryEl) {
+        const parts = [];
+        if (doneCount > 0) parts.push(`${doneCount} done`);
+        if (failedCount > 0) parts.push(`${failedCount} failed`);
+        summaryEl.textContent = parts.length ? `· ${parts.join(', ')}` : '';
+      }
+      const retryBtn = document.getElementById('retryFailedBtn');
+      if (retryBtn) {
+        retryBtn.style.display = failedCount > 0 && !busy ? 'inline-block' : 'none';
+        retryBtn.textContent = `Retry Failed (${failedCount})`;
+      }
 
       if (hasSelection) {
         btn.textContent = 'Fetch Info';
@@ -1994,68 +2020,146 @@
       }
     }
 
+    let playlistFilterQuery = '';
+    function applyPlaylistFilter(query) {
+      playlistFilterQuery = (query || '').trim().toLowerCase();
+      cardData.forEach((c, idx) => {
+        const el = document.getElementById(`card-${idx}`);
+        if (!el) return;
+        if (!playlistFilterQuery) {
+          el.style.display = '';
+          return;
+        }
+        const hay = `${c.title || ''} ${c.uploader || ''} ${c.url || ''}`.toLowerCase();
+        el.style.display = hay.includes(playlistFilterQuery) ? '' : 'none';
+      });
+    }
+
+    function saveQueueState() {
+      try {
+        if (!cardData.length) {
+          localStorage.removeItem('reclip-queue');
+          return;
+        }
+        const serialized = cardData.map(c => ({
+          ...c,
+          status: c.status === 'loading' ? 'selection' : (c.status === 'downloading' ? 'ready' : c.status),
+        }));
+        localStorage.setItem('reclip-queue', JSON.stringify({ format: currentFormat, cards: serialized }));
+      } catch {
+        // Ignore storage quota errors on huge playlists
+      }
+    }
+
+    function restoreQueueState() {
+      try {
+        const raw = localStorage.getItem('reclip-queue');
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!parsed || !Array.isArray(parsed.cards) || !parsed.cards.length) return;
+        currentFormat = parsed.format === 'audio' ? 'audio' : 'video';
+        document.querySelectorAll('.pill').forEach(b => {
+          b.classList.toggle('active', b.dataset.format === currentFormat);
+        });
+        cardData = parsed.cards;
+        renderAllCards();
+        updateResetButton();
+      } catch {
+        localStorage.removeItem('reclip-queue');
+      }
+    }
+
+    async function retryFailed() {
+      if (isBusy()) return;
+      const failedInfo = cardData.map((c, i) => c.status === 'info-error' ? i : -1).filter(i => i !== -1);
+      const failedDl = cardData.map((c, i) => c.status === 'error' ? i : -1).filter(i => i !== -1);
+      if (failedInfo.length) {
+        failedInfo.forEach(i => {
+          cardData[i].status = 'selection';
+          cardData[i].selected = true;
+          cardData[i].error = null;
+          renderCard(i);
+        });
+        await fetchSelected();
+      } else if (failedDl.length) {
+        failedDl.forEach(i => {
+          cardData[i].selected = true;
+        });
+        await dlBatch();
+      }
+    }
+
     async function fetchSelected() {
       const selectedIndices = cardData.map((c, i) => c.selected && c.status === 'selection' ? i : -1).filter(i => i !== -1);
       if (!selectedIndices.length) return;
 
       const btn = document.getElementById('batchActionBtn');
       btn.disabled = true;
-      btn.textContent = 'Fetching...';
       stopBatch = false;
-      updateTotalProgress(0, selectedIndices.length);
 
-      // We handle them sequentially for cleaner UI updates
-      let currentIdx = 0;
-      for (const idx of selectedIndices) {
-        if (stopBatch) break;
-        
-        updateTotalProgress(currentIdx, selectedIndices.length);
-        const fetchId = Math.random().toString(16).slice(2, 12);
-        const prevPlaylistTitle = cardData[idx].playlistTitle || '';
-        cardData[idx] = { url: cardData[idx].url, playlistTitle: prevPlaylistTitle, status: 'loading', fetchId };
-        renderCard(idx);
-        updateBatchControls();
-        
-        try {
-          const res = await fetch('/api/info', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ 
-              url: cardData[idx].url, 
-              format: currentFormat,
-              browser: getSelectedBrowser(),
-              fetch_id: fetchId
-            }),
-          });
-          const data = await res.json();
-          if (data.error) {
-            // Check if status was already set to error by cancelDownload
-            if (cardData[idx].status === 'loading') {
-              cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
+      const concurrency = Math.max(1, Math.min(3, parseInt(document.getElementById('parallelDownloads').value, 10) || 2));
+      const queue = [...selectedIndices];
+      let completed = 0;
+      updateTotalProgress(0, selectedIndices.length);
+      btn.textContent = `Fetching (0/${selectedIndices.length})...`;
+
+      async function worker() {
+        while (queue.length > 0 && !stopBatch) {
+          const idx = queue.shift();
+          if (idx === undefined) break;
+          const fetchId = Math.random().toString(16).slice(2, 12);
+          const prevPlaylistTitle = cardData[idx].playlistTitle || '';
+          cardData[idx] = { url: cardData[idx].url, playlistTitle: prevPlaylistTitle, status: 'loading', fetchId };
+          renderCard(idx);
+          updateBatchControls();
+
+          try {
+            const res = await fetch('/api/info', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                url: cardData[idx].url,
+                format: currentFormat,
+                browser: getSelectedBrowser(),
+                fetch_id: fetchId
+              }),
+            });
+            const data = await res.json();
+            if (data.error) {
+              if (cardData[idx].status === 'loading') {
+                cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
+              }
+            } else {
+              const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
+              const isDup = history.some(h => h.url === data.url);
+              cardData[idx] = {
+                ...cardData[idx],
+                ...data,
+                status: 'ready',
+                selected: !isDup,
+                isDuplicate: isDup,
+                selectedFormatId: data.formats?.[0]?.id || null,
+              };
             }
-          } else {
-            const history = JSON.parse(localStorage.getItem('reclip-history') || '[]');
-            const isDup = history.some(h => h.url === data.url);
-            cardData[idx] = {
-              ...cardData[idx],
-              ...data,
-              status: 'ready',
-              selected: !isDup,
-              isDuplicate: isDup,
-              selectedFormatId: data.formats?.[0]?.id || null,
-            };
+          } catch (err) {
+            if (cardData[idx].status === 'loading') {
+              cardData[idx] = { ...cardData[idx], status: 'info-error', error: err.message };
+            }
           }
-        } catch (err) {
-          if (cardData[idx].status === 'loading') {
-            cardData[idx] = { ...cardData[idx], status: 'info-error', error: err.message };
-          }
+          renderCard(idx);
+          completed++;
+          updateTotalProgress(completed, selectedIndices.length);
+          btn.textContent = `Fetching (${completed}/${selectedIndices.length})...`;
         }
-        renderCard(idx);
-        currentIdx++;
       }
+
+      const workers = Array.from({ length: Math.min(concurrency, selectedIndices.length) }, () => worker());
+      await Promise.all(workers);
+
       updateTotalProgress(selectedIndices.length, selectedIndices.length);
       stopBatch = false;
       updateBatchControls();
+      applyPlaylistFilter(playlistFilterQuery);
     }
 
     async function dlBatch() {
@@ -2179,6 +2283,10 @@
     function resetSession() {
       document.getElementById('urls').value = '';
       localStorage.removeItem('reclip-urls');
+      localStorage.removeItem('reclip-queue');
+      playlistFilterQuery = '';
+      const pf = document.getElementById('playlistFilter');
+      if (pf) pf.value = '';
       stopBatch = true; // cancel any in-flight batch
       cardData = [];
       document.getElementById('cards').innerHTML = '';
